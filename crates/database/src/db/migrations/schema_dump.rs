@@ -208,26 +208,18 @@ async fn dump_sqlite(connection: &AnyConnection, migration_data: bool) -> Result
     let client = Client::sqlite(connection)?;
     let schema = client.run("sqlite3", &[".schema --indent"], None).await?;
     let internal = regex::Regex::new(r"(?is)CREATE TABLE sqlite_.+?\);[\r\n]+").expect("the pattern is valid");
-    let mut schema = internal.replace_all(&String::from_utf8_lossy(&schema), "").into_owned();
+    let schema = internal.replace_all(&String::from_utf8_lossy(&schema), "").into_owned();
 
     let shadows = connection
         .query("SELECT name FROM pragma_table_list WHERE schema = 'main' AND type = 'shadow'")
         .use_write_connection()
         .select()
         .await?;
+    let mut names = Vec::with_capacity(shadows.len());
     for row in &shadows {
-        let name: String = row.try_get("name")?;
-        for quote in ['\'', '"'] {
-            let pattern = format!(
-                r"(?m)^CREATE TABLE IF NOT EXISTS {quote}{}{quote}[^;]*;\r?\n",
-                regex::escape(&name)
-            );
-            schema = regex::Regex::new(&pattern)
-                .expect("the pattern is escaped")
-                .replace_all(&schema, "")
-                .into_owned();
-        }
+        names.push(row.try_get::<String>("name")?);
     }
+    let mut schema = without_shadow_tables(schema, &names);
     schema.push('\n');
 
     if migration_data {
@@ -243,6 +235,26 @@ async fn dump_sqlite(connection: &AnyConnection, migration_data: bool) -> Result
     }
 
     Ok(schema.into_bytes())
+}
+
+/// The schema without the `CREATE TABLE` statements of the given shadow tables. Older `sqlite3`
+/// shells print them with `IF NOT EXISTS` and newer ones without it, so both forms are removed.
+#[cfg(feature = "database-sqlite")]
+fn without_shadow_tables(mut schema: String, shadows: &[String]) -> String {
+    for name in shadows {
+        for quote in ['\'', '"'] {
+            let pattern = format!(
+                r"(?m)^CREATE TABLE (?:IF NOT EXISTS )?{quote}{}{quote}[^;]*;\r?\n",
+                regex::escape(name)
+            );
+            schema = regex::Regex::new(&pattern)
+                .expect("the pattern is escaped")
+                .replace_all(&schema, "")
+                .into_owned();
+        }
+    }
+
+    schema
 }
 
 /// Load a dump into the connection's database.
@@ -546,4 +558,58 @@ fn decode(value: &str) -> String {
     percent_encoding::percent_decode_str(value)
         .decode_utf8_lossy()
         .into_owned()
+}
+
+#[cfg(all(test, feature = "database-sqlite"))]
+mod tests {
+    use super::*;
+
+    const OLDER_SHELL: &str = "CREATE TABLE users(id integer primary key autoincrement, email varchar);
+CREATE VIRTUAL TABLE users_search USING fts5(email)
+/* users_search(email) */;
+CREATE TABLE IF NOT EXISTS 'users_search_data'(id INTEGER PRIMARY KEY, block BLOB);
+CREATE TABLE IF NOT EXISTS 'users_search_idx'(
+  segid,
+  term,
+  pgno,
+  PRIMARY KEY(segid, term)
+) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS \"users_search_config\"(k PRIMARY KEY, v) WITHOUT ROWID;
+";
+
+    const NEWER_SHELL: &str = "CREATE TABLE users(id integer primary key autoincrement, email varchar);
+CREATE VIRTUAL TABLE users_search USING fts5(email);
+/* users_search(email) */
+CREATE TABLE 'users_search_data'(id INTEGER PRIMARY KEY, block BLOB);
+CREATE TABLE 'users_search_idx'(
+  segid,
+  term,
+  pgno,
+  PRIMARY KEY(segid, term)
+) WITHOUT ROWID;
+CREATE TABLE \"users_search_config\"(k PRIMARY KEY, v) WITHOUT ROWID;
+";
+
+    #[test]
+    fn shadow_tables_are_removed_with_or_without_if_not_exists() {
+        let shadows = ["users_search_data", "users_search_idx", "users_search_config"].map(String::from);
+
+        for schema in [OLDER_SHELL, NEWER_SHELL] {
+            let schema = without_shadow_tables(schema.to_owned(), &shadows);
+
+            assert!(schema.contains("CREATE TABLE users("), "{schema}");
+            assert!(schema.contains("CREATE VIRTUAL TABLE users_search"), "{schema}");
+            assert!(!schema.contains("users_search_data"), "{schema}");
+            assert!(!schema.contains("users_search_idx"), "{schema}");
+            assert!(!schema.contains("users_search_config"), "{schema}");
+        }
+    }
+
+    #[test]
+    fn tables_that_are_not_shadow_tables_are_kept() {
+        let schema = "CREATE TABLE 'users_search_data_archive'(id INTEGER PRIMARY KEY);\n";
+        let shadows = ["users_search_data".to_owned()];
+
+        assert_eq!(without_shadow_tables(schema.to_owned(), &shadows), schema);
+    }
 }
