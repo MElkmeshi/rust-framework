@@ -117,8 +117,10 @@ pub async fn migrate(tx: &mut AnyTransaction<'_>) -> laravel::Result<()> {
     root.write(path, "// edited");
     app.command("make:migration CreatePostsTable")
         .await
-        .assert_failed()
-        .assert_error_output_contains(&format!("failed to write `{path}`"));
+        .assert_successful()
+        .assert_error_output_contains(
+            "Migration created at `database/migrations/2026_10_27_143006_create_posts_table.rs`.",
+        );
     assert_eq!(std::fs::read_to_string(root.join(path))?, "// edited");
 
     app.command("make:migration ../posts")
@@ -159,7 +161,7 @@ pub async fn migrate(_tx: &mut AnyTransaction<'_>) -> laravel::Result<()> {
         .create();
     app.travel_to("2026-10-27T14:30:05Z".parse::<Timestamp>()?);
 
-    for (command, name, migration) in [
+    let cases = [
         ("make:migration create_posts", "create_posts", CREATE_POSTS),
         (
             "make:migration add_slug_to_posts_table",
@@ -184,12 +186,27 @@ pub async fn migrate(_tx: &mut AnyTransaction<'_>) -> laravel::Result<()> {
             "create_articles_table",
             ALTER_POSTS,
         ),
-    ] {
+    ];
+    for (second, (command, name, migration)) in (5..).zip(cases) {
         app.command(command).await.assert_successful();
 
-        let path = root.join(format!("database/migrations/2026_10_27_143005_{name}.rs"));
+        let path = root.join(format!("database/migrations/2026_10_27_1430{second:02}_{name}.rs"));
         assert_eq!(std::fs::read_to_string(path)?, migration, "{command}");
     }
+
+    let mut files: Vec<String> = std::fs::read_dir(root.join("database/migrations"))?
+        .map(|entry| Ok(entry?.file_name().to_string_lossy().into_owned()))
+        .collect::<std::io::Result<_>>()?;
+    files.sort();
+    let names: Vec<&str> = files
+        .iter()
+        .map(|file| &file["2026_10_27_143005_".len()..file.len() - 3])
+        .collect();
+    assert_eq!(
+        names,
+        cases.map(|(_, name, _)| name),
+        "migrations run in the order they were made"
+    );
     app.command("make:migration import_posts --table=posts --create=articles")
         .await
         .assert_exit_code(2)

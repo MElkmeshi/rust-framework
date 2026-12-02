@@ -58,10 +58,8 @@ impl Make {
             (Some(table), _) => Stub::Alter(table),
             (None, None) => Stub::guess(&name),
         };
-        let path = format!(
-            "database/migrations/{}_{name}.rs",
-            crate::now().strftime("%Y_%m_%d_%H%M%S")
-        );
+        let directory = crate::config().app.base_path.join("database/migrations");
+        let path = format!("database/migrations/{}_{name}.rs", unused_prefix(&directory)?);
         let file = crate::config().app.base_path.join(&path);
         let write = || {
             fs::create_dir_all(file.parent().expect("the path has a directory"))?;
@@ -76,6 +74,34 @@ impl Make {
         write().with_context(|| format!("failed to write `{path}`"))?;
         console.success(format!("Migration created at `{path}`."));
         Ok(())
+    }
+}
+
+/// The current time as a migration's prefix, a second later for each migration that already has
+/// it, so migrations made in the same second still run in the order they were made.
+fn unused_prefix(directory: &std::path::Path) -> Result<String> {
+    let existing: Vec<String> = match fs::read_dir(directory) {
+        Ok(entries) => entries
+            .filter_map(|entry| entry.ok()?.file_name().into_string().ok())
+            .collect(),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+        Err(error) => {
+            return Err(crate::error::fail(format!(
+                "failed to read `{}`: {error}",
+                directory.display()
+            )));
+        }
+    };
+
+    let mut time = crate::now();
+    loop {
+        let prefix = time.strftime("%Y_%m_%d_%H%M%S").to_string();
+        if !existing.iter().any(|name| name.starts_with(&format!("{prefix}_"))) {
+            return Ok(prefix);
+        }
+        time = time
+            .checked_add(jiff::SignedDuration::from_secs(1))
+            .map_err(|error| crate::error::fail(error.to_string()))?;
     }
 }
 
