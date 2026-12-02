@@ -250,7 +250,9 @@ impl IntoResponse for File {
 /// `filename*` when the ASCII name differs from the original, as RFC 6266 defines.
 ///
 /// The ASCII name is transliterated, so "Résumé" becomes "Resume". It never contains `%`, because
-/// some browsers decode it. Control characters, quotes, and path separators become `_`.
+/// some browsers decode it. Control characters, quotes, and path separators become `_`. Like
+/// PHP Laravel, the name is only quoted when it isn't a plain token, so `report.pdf` is sent as
+/// `filename=report.pdf` and `Q3 Report.pdf` as `filename="Q3 Report.pdf"`.
 pub fn content_disposition(kind: &str, name: &str) -> HeaderValue {
     let fallback: String = deunicode::deunicode(name)
         .chars()
@@ -264,12 +266,21 @@ pub fn content_disposition(kind: &str, name: &str) -> HeaderValue {
         })
         .collect();
 
-    let mut value = format!("{kind}; filename=\"{fallback}\"");
+    let is_token = !fallback.is_empty()
+        && fallback
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b"!#$%&'*.^_`|~-".contains(&byte));
+
+    let mut value = if is_token {
+        format!("{kind}; filename={fallback}")
+    } else {
+        format!("{kind}; filename=\"{fallback}\"")
+    };
 
     if fallback != name {
-        value.push_str("; filename*=UTF-8''");
+        value.push_str("; filename*=utf-8''");
         for byte in name.bytes() {
-            if byte.is_ascii_alphanumeric() || b"!#$&+-.^_`|~".contains(&byte) {
+            if byte.is_ascii_alphanumeric() || b"-._~".contains(&byte) {
                 value.push(byte as char);
             } else {
                 let _ = write!(value, "%{byte:02X}");
@@ -288,7 +299,39 @@ mod tests {
     fn other_names_get_an_exact_utf8_name_too() {
         assert_eq!(
             content_disposition("attachment", "Résumé \"final\".pdf"),
-            r#"attachment; filename="Resume _final_.pdf"; filename*=UTF-8''R%C3%A9sum%C3%A9%20%22final%22.pdf"#
+            r#"attachment; filename="Resume _final_.pdf"; filename*=utf-8''R%C3%A9sum%C3%A9%20%22final%22.pdf"#
+        );
+    }
+
+    #[test]
+    fn plain_token_names_are_not_quoted() {
+        assert_eq!(
+            content_disposition("attachment", "report.pdf"),
+            "attachment; filename=report.pdf"
+        );
+        assert_eq!(
+            content_disposition("inline", "Q3_report-v2.pdf"),
+            "inline; filename=Q3_report-v2.pdf"
+        );
+    }
+
+    #[test]
+    fn names_with_separators_are_quoted() {
+        assert_eq!(
+            content_disposition("attachment", "Q3 Report.pdf"),
+            r#"attachment; filename="Q3 Report.pdf""#
+        );
+        assert_eq!(
+            content_disposition("attachment", "a+b (1).csv"),
+            r#"attachment; filename="a+b (1).csv""#
+        );
+    }
+
+    #[test]
+    fn the_exact_name_is_encoded_like_rawurlencode() {
+        assert_eq!(
+            content_disposition("attachment", "café!#$&+^`|.txt"),
+            r#"attachment; filename="cafe!#$&+^`|.txt"; filename*=utf-8''caf%C3%A9%21%23%24%26%2B%5E%60%7C.txt"#
         );
     }
 
@@ -296,7 +339,7 @@ mod tests {
     fn the_ascii_name_is_php_laravels() {
         assert_eq!(
             content_disposition("attachment", "Größe 100%/2.csv"),
-            r#"attachment; filename="Grosse 100_2.csv"; filename*=UTF-8''Gr%C3%B6%C3%9Fe%20100%25%2F2.csv"#
+            r#"attachment; filename="Grosse 100_2.csv"; filename*=utf-8''Gr%C3%B6%C3%9Fe%20100%25%2F2.csv"#
         );
     }
 }

@@ -161,7 +161,7 @@ async fn any_response_takes_headers() {
     app.get("/download")
         .await
         .assert_header("x-export", "1")
-        .assert_header("content-disposition", "attachment; filename=\"a.csv\"");
+        .assert_header("content-disposition", "attachment; filename=a.csv");
     app.get("/streamed")
         .await
         .assert_see("ab")

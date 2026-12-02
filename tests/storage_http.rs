@@ -154,12 +154,12 @@ async fn default_disk_helpers_use_the_configured_disk() {
         .await
         .assert_ok()
         .assert_see("chosen disk")
-        .assert_header("content-disposition", "attachment; filename=\"report.txt\"");
+        .assert_header("content-disposition", "attachment; filename=report.txt");
     app.get("/api/inline")
         .await
         .assert_ok()
         .assert_see("chosen disk")
-        .assert_header("content-disposition", "inline; filename=\"report.txt\"");
+        .assert_header("content-disposition", "inline; filename=report.txt");
     app.put(&upload.url)
         .json(serde_json::json!("uploaded"))
         .await
@@ -325,7 +325,7 @@ async fn downloads_and_mounts_handle_head_ranges_and_missing_files() {
     app.get("/download")
         .await
         .assert_ok()
-        .assert_header("content-disposition", "attachment; filename=\"Invoice.txt\"");
+        .assert_header("content-disposition", "attachment; filename=Invoice.txt");
     app.get("/download/flashed")
         .await
         .assert_ok()

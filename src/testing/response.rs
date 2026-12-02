@@ -2132,8 +2132,9 @@ fn download_name(disposition: &str) -> Option<String> {
     let exact = parameters
         .iter()
         .find(|(name, _)| name.eq_ignore_ascii_case("filename*"))
-        .and_then(|(_, value)| value.strip_prefix("UTF-8''"))
-        .and_then(|name| percent_encoding::percent_decode_str(name).decode_utf8().ok());
+        .and_then(|(_, value)| value.split_once("''"))
+        .filter(|(charset, _)| charset.eq_ignore_ascii_case("UTF-8"))
+        .and_then(|(_, name)| percent_encoding::percent_decode_str(name).decode_utf8().ok());
     if let Some(name) = exact {
         return Some(name.into_owned());
     }

@@ -98,7 +98,7 @@ async fn headers_cookies_and_flash_added_to_a_file_response_are_kept() {
     response
         .assert_ok()
         .assert_header("content-type", "text/markdown")
-        .assert_header("content-disposition", r#"attachment; filename="report.txt""#)
+        .assert_header("content-disposition", "attachment; filename=report.txt")
         .assert_session_has("status", "Exported")
         .assert_see("Revenue is up.");
     assert_eq!(response.cookie("exported").as_deref(), Some("yes"));
@@ -201,7 +201,7 @@ async fn generated_content_is_downloaded_with_a_name_and_type() {
         .assert_header("content-type", "text/csv")
         .assert_header(
             "content-disposition",
-            r#"attachment; filename="Utilisateurs ete.csv"; filename*=UTF-8''Utilisateurs%20%C3%A9t%C3%A9.csv"#,
+            r#"attachment; filename="Utilisateurs ete.csv"; filename*=utf-8''Utilisateurs%20%C3%A9t%C3%A9.csv"#,
         );
     assert_eq!(export.text(), "name,email\nTaylor,taylor@laravel.com\n");
 
