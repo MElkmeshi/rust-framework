@@ -112,7 +112,21 @@ pub(super) fn one_of(field: &Field<'_>, values: &[String]) -> Option<Message> {
 }
 
 pub(super) fn not_one_of(field: &Field<'_>, values: &[String]) -> Option<Message> {
-    choice(field, values).then(|| Message::rule("not_one_of").with("values", values.join(", ")))
+    let listed = |decoded: &Decoded<'_>| values.iter().any(|expected| decoded.matches_choice(expected));
+    let json_listed = |item: &serde_json::Value| listed(&Decoded::Json(item.clone()));
+    let matches = field.is_present()
+        && match field.decoded {
+            Decoded::List(items) => items.iter().any(listed),
+            Decoded::Set(set) => set.items.iter().any(listed),
+            Decoded::Map(map) => map.entries.iter().any(|(_, _, item)| listed(item)),
+            Decoded::Raw(InputValue::Array(items)) => items.iter().any(|item| listed(&Decoded::Raw(item))),
+            Decoded::Raw(InputValue::Object(map)) => map.values().any(|item| listed(&Decoded::Raw(item))),
+            Decoded::Json(serde_json::Value::Array(items)) => items.iter().any(json_listed),
+            Decoded::Json(serde_json::Value::Object(map)) => map.values().any(json_listed),
+            decoded => listed(decoded),
+        };
+
+    matches.then(|| Message::rule("not_one_of").with("values", values.join(", ")))
 }
 
 pub(super) fn prefix(field: &Field<'_>, rule: &'static str, values: &[String], expected: bool) -> Option<Message> {

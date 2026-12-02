@@ -928,7 +928,7 @@ Most rules skip missing fields and blank strings. Add `required` to a field that
 | `min_length(3)` | Text of at least 3 characters |
 | `max_length(255)` | Text of at most 255 characters |
 | `one_of("draft", "published")` | One of the choices |
-| `not_one_of("admin", "root")` | None of the choices |
+| `not_one_of("admin", "root")` | None of the choices, and not a list or map holding one |
 | `confirmed` | The same as the `<name>_confirmation` field (for example, `password_confirmation`) |
 | `same(email)` | The same as another field |
 | `different(username)` | Different from another field |

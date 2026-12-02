@@ -2240,6 +2240,50 @@ async fn boolean_decoding_and_accepted_declined_rules_never_disagree() {
 }
 
 #[tokio::test]
+async fn not_one_of_rejects_collections_holding_a_listed_value() {
+    #[derive(Debug, Deserialize, Validate)]
+    #[validate(anyone)]
+    struct RoleChange {
+        #[validate(not_one_of("admin", "root"))]
+        role: serde_json::Value,
+        #[validate(not_one_of("admin", "root"))]
+        roles: Vec<String>,
+    }
+
+    let app = api_app(|route: &mut Router| {
+        route.post("/roles", |Valid(_): Valid<RoleChange>| async { "ok" });
+    });
+
+    for allowed in [
+        json!({"role": "editor", "roles": ["editor"]}),
+        json!({"role": ["editor", "viewer"], "roles": []}),
+        json!({"role": {"primary": "editor"}, "roles": ["editor", "viewer"]}),
+        json!({"role": [["admin"]], "roles": ["editor"]}),
+    ] {
+        app.post("/api/roles").json(allowed).await.assert_ok();
+    }
+
+    for role in [
+        json!("admin"),
+        json!(["admin"]),
+        json!(["editor", "root"]),
+        json!({"primary": "admin"}),
+    ] {
+        app.post("/api/roles")
+            .json(json!({"role": role, "roles": ["editor"]}))
+            .await
+            .assert_status(422)
+            .assert_invalid(&["role"]);
+    }
+
+    app.post("/api/roles")
+        .json(json!({"role": "editor", "roles": ["editor", "admin"]}))
+        .await
+        .assert_status(422)
+        .assert_invalid(&["roles"]);
+}
+
+#[tokio::test]
 async fn typed_coercion_cannot_bypass_comparison_choice_distinct_or_membership_rules() {
     type AccountId = u64;
 
