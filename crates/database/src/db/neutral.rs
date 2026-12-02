@@ -191,6 +191,11 @@ impl AnyConnection {
         dispatch!(self, AnyConnection, connection => connection.entry.base_path.clone())
     }
 
+    /// The table that records which migrations have run on this connection.
+    pub(crate) fn migrations_table(&self) -> &str {
+        dispatch!(self, AnyConnection, connection => &connection.entry.migrations_table)
+    }
+
     /// Return the name the connection is registered under, or `on-demand` for one from
     /// [`DatabaseManager::connect`](super::DatabaseManager::connect).
     #[must_use]

@@ -18,6 +18,7 @@ use crate::time::ExactDuration;
 /// | --- | --- | --- |
 /// | `default` | `DB_CONNECTION` | `postgres` |
 /// | `connections` | `DATABASE_URL`, `DB_MAX_CONNECTIONS`, `DB_TIME_PRECISION`, `DB_READ_HOSTS`, `DB_WRITE_URL`, and `DB_STICKY` set up the default connection | None |
+/// | `migrations_table` | None | `migrations` |
 ///
 /// Reading the configuration doesn't open any database connection.
 ///
@@ -43,6 +44,10 @@ pub struct Database {
     pub default: String,
     /// The connections, keyed by name.
     pub connections: BTreeMap<String, ConnectionConfig>,
+    /// The table that records which migrations have run on each connection, like Laravel's
+    /// `database.migrations.table`. The name may contain only letters, digits, and underscores,
+    /// and any other name stops the application from starting.
+    pub migrations_table: String,
 }
 
 impl Default for Database {
@@ -50,6 +55,7 @@ impl Default for Database {
         Self {
             default: "postgres".into(),
             connections: BTreeMap::new(),
+            migrations_table: "migrations".into(),
         }
     }
 }

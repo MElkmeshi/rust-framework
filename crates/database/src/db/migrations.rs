@@ -41,7 +41,9 @@ use std::pin::Pin;
 
 #[cfg(any(feature = "database-postgres", feature = "database-mysql"))]
 use self::missing_database::MissingDatabase;
-use super::{AnyConnection, AnyTransaction};
+use super::identifier::quote;
+use super::sqlx::AssertSqlSafe;
+use super::{AnyConnection, AnyTransaction, Driver};
 use crate::Result;
 use crate::error::ErrorInternals as _;
 
@@ -186,7 +188,7 @@ impl<'m> Migrator<'m> {
 
         self.connection
             .schema()
-            .create("migrations", |table| {
+            .create(self.connection.migrations_table(), |table| {
                 table.increments("id");
                 table.string("migration");
                 table.integer("batch");
@@ -195,7 +197,10 @@ impl<'m> Migrator<'m> {
     }
 
     async fn table_exists(&self) -> Result<bool> {
-        self.connection.schema().has_table("migrations").await
+        self.connection
+            .schema()
+            .has_table(self.connection.migrations_table())
+            .await
     }
 
     /// Return the connection's database if it doesn't exist yet, as on a new machine.
@@ -219,7 +224,10 @@ impl<'m> Migrator<'m> {
     /// squashed, so drop the table first.
     pub async fn load_schema(&self, dump: &schema_dump::SchemaFile) -> Result<()> {
         if self.table_exists().await? {
-            self.connection.schema().drop("migrations").await?;
+            self.connection
+                .schema()
+                .drop(self.connection.migrations_table())
+                .await?;
         }
         schema_dump::load(&self.connection, dump).await.map_err(|error| {
             let path = dump.display_path(&self.connection.base_path());
@@ -248,9 +256,13 @@ impl<'m> Migrator<'m> {
             return Ok(Vec::new());
         }
 
+        let sql = format!(
+            "SELECT migration, batch FROM {} ORDER BY batch, migration",
+            quote(self.connection.driver(), self.connection.migrations_table())
+        );
         let rows = self
             .connection
-            .query("SELECT migration, batch FROM migrations ORDER BY batch, migration")
+            .query(AssertSqlSafe(sql))
             .use_write_connection()
             .select()
             .await?;
@@ -277,19 +289,20 @@ impl<'m> Migrator<'m> {
     /// Run a migration, then record it in `batch`. In a transaction step, both commit together.
     async fn run(&self, migration: &Migration, batch: i64) -> Result<()> {
         let name = migration.name;
+        let table = self.connection.migrations_table();
         let run = async {
             match migration.step {
                 Step::Transaction(step) => {
                     super::schema::transaction(&self.connection, async |tx| {
                         step(tx).await?;
-                        record(tx, name, batch).await
+                        record(tx, table, name, batch).await
                     })
                     .await
                 }
                 Step::Connection(step) => {
                     step(&self.connection).await?;
                     self.connection
-                        .transaction(async |tx| record(tx, name, batch).await)
+                        .transaction(async |tx| record(tx, table, name, batch).await)
                         .await
                 }
             }
@@ -299,9 +312,16 @@ impl<'m> Migrator<'m> {
     }
 }
 
-async fn record(tx: &mut AnyTransaction<'_>, name: &str, batch: i64) -> Result<()> {
-    crate::db::query!(tx, "INSERT INTO migrations (migration, batch) VALUES ({name}, {batch})")
-        .insert()
-        .await?;
+async fn record(tx: &mut AnyTransaction<'_>, table: &str, name: &str, batch: i64) -> Result<()> {
+    let placeholders = if tx.driver() == Driver::Postgres {
+        "$1, $2"
+    } else {
+        "?, ?"
+    };
+    let sql = format!(
+        "INSERT INTO {} (migration, batch) VALUES ({placeholders})",
+        quote(tx.driver(), table)
+    );
+    tx.query(AssertSqlSafe(sql)).bind(name).bind(batch).insert().await?;
     Ok(())
 }

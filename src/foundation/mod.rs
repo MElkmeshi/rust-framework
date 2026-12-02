@@ -1124,6 +1124,12 @@ fn register(
 fn register_database(registrar: &mut Registrar, config: &Config) -> Result<(), StartupError> {
     let migrations = std::mem::take(&mut registrar.migrations);
     migrations.validate().map_err(StartupError::Migrations)?;
+    let table = &config.database.migrations_table;
+    if table.contains('.') || !crate::db::identifier::is_identifier_path(table) {
+        return Err(StartupError::Migrations(format!(
+            "the migrations table `{table}` must be letters, digits and underscores"
+        )));
+    }
     registrar.instance(migrations);
     if !registrar.is_bound::<crate::db::SchemaDumps>() {
         registrar.instance(crate::db::SchemaDumps::default());
@@ -1328,7 +1334,7 @@ pub enum StartupError {
     /// two workflows share a name.
     #[error("the application's workflows are invalid: {0}")]
     Workflow(String),
-    /// Two migrations have the same name.
+    /// Two migrations have the same name, or the migrations table's name is invalid.
     #[error("the application's migrations are invalid: {0}")]
     Migrations(String),
     /// The application refreshes the database outside the `testing` environment, where it could

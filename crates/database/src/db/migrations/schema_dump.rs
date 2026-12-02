@@ -129,7 +129,7 @@ impl SchemaFile {
 /// Returns an error when the database's client isn't installed or fails, or the file can't be
 /// written.
 pub async fn dump(connection: &AnyConnection, path: &Path, migration_data: bool) -> Result<()> {
-    let migration_data = migration_data && connection.schema().has_table("migrations").await?;
+    let migration_data = migration_data && connection.schema().has_table(connection.migrations_table()).await?;
     let dumped = match connection.driver() {
         #[cfg(feature = "database-postgres")]
         Driver::Postgres => {
@@ -144,7 +144,7 @@ pub async fn dump(connection: &AnyConnection, path: &Path, migration_data: bool)
                     .scalar()
                     .await?
                     .ok_or_else(|| crate::error::fail("the PostgreSQL connection has no current schema"))?;
-                let table = format!("{schema}.migrations");
+                let table = format!("{schema}.{}", connection.migrations_table());
                 dumped.extend(
                     client
                         .run(
@@ -168,7 +168,7 @@ pub async fn dump(connection: &AnyConnection, path: &Path, migration_data: bool)
                 dumped.extend(
                     client
                         .mysqldump(&[
-                            "migrations",
+                            connection.migrations_table(),
                             "--no-create-info",
                             "--skip-extended-insert",
                             "--skip-routines",
@@ -231,7 +231,8 @@ async fn dump_sqlite(connection: &AnyConnection, migration_data: bool) -> Result
     schema.push('\n');
 
     if migration_data {
-        let rows = client.run("sqlite3", &[".dump 'migrations'"], None).await?;
+        let dump = format!(".dump '{}'", connection.migrations_table());
+        let rows = client.run("sqlite3", &[&dump], None).await?;
         let insert = regex::Regex::new(r"(?i)^\s*(--|INSERT\s)").expect("the pattern is valid");
         for line in String::from_utf8_lossy(&rows)
             .lines()

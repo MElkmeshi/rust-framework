@@ -118,6 +118,56 @@ async fn schema_dump_writes_the_sqlite_schema_with_the_migrations_rows() -> lara
 }
 
 #[tokio::test]
+async fn schema_dump_dumps_and_fresh_loads_the_configured_migrations_table() -> laravel::Result<()> {
+    let root = TempDir::new("schema-dump-migrations-table");
+    let url = sqlite(&root);
+    let app = Application::configure()
+        .replace_env(Env::from_iter([
+            ("APP_ENV", "testing"),
+            ("APP_BASE_PATH", root.to_str().unwrap()),
+        ]))
+        .with_config(move |config, _| {
+            let mut connection = ConnectionConfig::new(url);
+            connection.max_connections = 1;
+            config.database.default = "primary".into();
+            config.database.connections.insert("primary".into(), connection);
+            config.database.migrations_table = "rust_migrations".into();
+        })
+        .with_migrations(users())
+        .create();
+    app.command("migrate").await.assert_successful();
+
+    app.command("schema:dump").await.assert_successful();
+    let dump = std::fs::read_to_string(root.join("database/schema/primary-schema.sql"))?;
+    assert!(
+        dump.contains(&format!("INSERT INTO rust_migrations VALUES(1,'{USERS}',1);")),
+        "{dump}"
+    );
+    assert!(
+        dump.contains(&format!("INSERT INTO rust_migrations VALUES(2,'{INDEX}',1);")),
+        "{dump}"
+    );
+    assert!(!dump.contains("INSERT INTO migrations"), "{dump}");
+
+    app.command("migrate:fresh")
+        .await
+        .assert_successful()
+        .assert_error_output_contains("Loading schema dump `database/schema/primary-schema.sql`...")
+        .assert_error_output_contains("No pending migrations found.");
+    let connection = app.resolve::<DatabaseManager>().await.default_connection()?;
+    let recorded: Vec<(String, i64)> = connection
+        .query("SELECT migration, batch FROM rust_migrations ORDER BY id")
+        .select()
+        .await?
+        .iter()
+        .map(|row| Ok((row.try_get("migration")?, row.try_get("batch")?)))
+        .collect::<laravel::Result<_>>()?;
+    assert_eq!(recorded, ran(&[(USERS, 1), (INDEX, 1)]));
+    assert!(!has_table(&app, "migrations").await?);
+    Ok(())
+}
+
+#[tokio::test]
 async fn prune_deletes_the_migration_files_and_keeps_the_directory() -> laravel::Result<()> {
     let root = TempDir::with_files(
         "schema-dump-prune",

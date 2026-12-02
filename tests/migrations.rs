@@ -450,6 +450,75 @@ fn two_migrations_with_the_same_name_stop_the_application() {
     );
 }
 
+#[tokio::test]
+async fn a_configured_migrations_table_leaves_another_applications_migrations_table_alone() -> laravel::Result<()> {
+    let legacy = "2014_10_12_000000_create_password_resets_table";
+    let app = Application::configure()
+        .replace_env(Env::from_iter([("APP_ENV", "testing")]))
+        .with_config(|config, _| {
+            config.database.default = "primary".into();
+            config.database.connections.insert("primary".into(), memory());
+            config.database.migrations_table = "rust_migrations".into();
+        })
+        .with_migrations(users())
+        .create();
+    let connection = app.resolve::<DatabaseManager>().await.connection("primary")?;
+    connection
+        .query("CREATE TABLE migrations (id INTEGER PRIMARY KEY, migration VARCHAR NOT NULL, batch INTEGER NOT NULL)")
+        .statement()
+        .await?;
+    db::query!(
+        connection,
+        "INSERT INTO migrations (migration, batch) VALUES ({legacy}, 1)"
+    )
+    .insert()
+    .await?;
+
+    app.command("migrate")
+        .await
+        .assert_successful()
+        .assert_error_output_contains("2 migrations ran.");
+    app.command("migrate")
+        .await
+        .assert_successful()
+        .assert_error_output_contains("No pending migrations found.");
+    let recorded: Vec<(String, i64)> = connection
+        .query("SELECT migration, batch FROM rust_migrations ORDER BY id")
+        .select()
+        .await?
+        .iter()
+        .map(|row| Ok((row.try_get("migration")?, row.try_get("batch")?)))
+        .collect::<laravel::Result<_>>()?;
+    assert_eq!(recorded, ran(&[(USERS, 1), (INDEX, 1)]));
+    let untouched = connection.query("SELECT migration FROM migrations").select().await?;
+    assert_eq!(untouched.len(), 1);
+    assert_eq!(untouched[0].try_get::<String>("migration")?, legacy);
+
+    let status = app.command("migrate:status").await;
+    status.assert_successful();
+    assert_eq!(status_line(status.output(), USERS), format!("{USERS} 1 ran"));
+    assert!(!status.output().contains(legacy), "{}", status.output());
+    Ok(())
+}
+
+#[test]
+fn a_migrations_table_that_isnt_a_plain_name_stops_the_application() {
+    for table in ["app.migrations", "migrations; DROP TABLE users"] {
+        let error = Application::configure()
+            .replace_env(Env::default())
+            .with_config(move |config, _| config.database.migrations_table = table.into())
+            .try_create()
+            .expect_err("an invalid migrations table should be a startup error");
+
+        assert_eq!(
+            error,
+            StartupError::Migrations(format!(
+                "the migrations table `{table}` must be letters, digits and underscores"
+            ))
+        );
+    }
+}
+
 #[cfg(feature = "database-postgres")]
 #[tokio::test]
 #[ignore = "requires LARAVEL_TEST_POSTGRES_URL pointing to a disposable database"]

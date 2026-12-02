@@ -12,6 +12,7 @@
     - [Checking which migrations have run](#checking-which-migrations-have-run)
     - [Rebuilding the database](#rebuilding-the-database)
     - [Choosing a connection](#choosing-a-connection)
+    - [Naming the migrations table](#naming-the-migrations-table)
     - [Running migrations in production](#running-migrations-in-production)
 - [Registering migrations](#registering-migrations)
     - [Rebuilding after adding a migration](#rebuilding-after-adding-a-migration)
@@ -224,6 +225,28 @@ Migrations run against your default connection unless you pass `--database` to `
 ```shell
 laravel migrate --database reporting
 ```
+
+<a name="naming-the-migrations-table"></a>
+### Naming the migrations table
+
+Laravel records the migrations it has run in a table named `migrations`. If your application shares its database with another application that keeps its own `migrations` table, such as a PHP Laravel application you're moving from, give yours a different name with the `migrations_table` setting in `src/config/database.rs`:
+
+```rust
+// src/config/database.rs
+use laravel::config::database::Database;
+use laravel::config::{self, Env};
+
+#[config::section]
+fn database(env: &Env) -> Database {
+    let mut database = Database::from_env(env);
+
+    database.migrations_table = "rust_migrations".into();
+
+    database
+}
+```
+
+`migrate`, `migrate:fresh`, `migrate:status`, `schema:dump`, and the databases your tests [refresh](#testing) all use this table on every connection. The name may contain only letters, digits, and underscores, and any other name stops your application from starting. Keep in mind that `migrate:fresh` still drops every table in the database, including the other application's.
 
 <a name="running-migrations-in-production"></a>
 ### Running migrations in production
