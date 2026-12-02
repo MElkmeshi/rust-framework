@@ -73,6 +73,11 @@ impl InvalidInput {
         self
     }
 
+    /// Adds a field's first message at a position among the fields.
+    pub(crate) fn insert(&mut self, index: usize, field: String, message: String) {
+        self.errors.shift_insert(index, field, vec![message]);
+    }
+
     /// Returns the messages by field, in the order they were added.
     #[must_use]
     pub const fn errors(&self) -> &IndexMap<String, Vec<String>> {

@@ -841,6 +841,106 @@ async fn inertia_pages_receive_a_forms_errors_under_its_name() {
         );
 }
 
+#[derive(Debug, Deserialize, Serialize, Validate)]
+#[validate(anyone)]
+struct NewOrder {
+    #[validate(required)]
+    qty: i64,
+    #[validate(required)]
+    name: String,
+    #[validate(required)]
+    price: i64,
+}
+
+fn error_fields(errors: &Value) -> Vec<&str> {
+    errors
+        .as_object()
+        .expect("errors object")
+        .keys()
+        .map(String::as_str)
+        .collect()
+}
+
+#[tokio::test]
+async fn type_errors_keep_their_fields_place_among_rule_errors() {
+    let app = api_app(|route: &mut Router| {
+        route.post("/orders", |Valid(order): Valid<NewOrder>| async move { Json(order) });
+    });
+
+    let json = app
+        .post("/api/orders")
+        .json(json!({ "qty": "abc", "name": "   ", "price": "free" }))
+        .await;
+    json.assert_status(422)
+        .assert_json_path("message", "The qty field must be an integer. (and 2 more errors)");
+    assert_eq!(error_fields(&json.json()["errors"]), ["qty", "name", "price"]);
+
+    let price_only = app
+        .post("/api/orders")
+        .json(json!({ "qty": 2, "name": "", "price": "free" }))
+        .await;
+    price_only
+        .assert_status(422)
+        .assert_json_path("message", "The name field is required. (and 1 more error)");
+    assert_eq!(error_fields(&price_only.json()["errors"]), ["name", "price"]);
+
+    let form = app
+        .post("/api/orders")
+        .form([("qty", "abc"), ("name", ""), ("price", "free")])
+        .await;
+    form.assert_status(422)
+        .assert_json_path("message", "The qty field must be an integer. (and 2 more errors)");
+    assert_eq!(error_fields(&form.json()["errors"]), ["qty", "name", "price"]);
+}
+
+#[cfg(feature = "inertia")]
+#[tokio::test]
+async fn inertia_pages_list_type_errors_in_field_order() {
+    use laravel::inertia::{self, Inertia};
+    struct Handle;
+    impl inertia::Middleware for Handle {}
+    let app = Application::configure()
+        .replace_env(Env::default())
+        .with_config(|config, _| {
+            config.app.key = Some(Encrypter::generate_key(Cipher::Aes256Cbc));
+            config.session.driver = Driver::Memory;
+        })
+        .with_routing(|routing, _| {
+            routing.web(|route: &mut Router| {
+                route.get("/orders", |inertia: Inertia| async move {
+                    inertia.render("Orders", inertia::props! {})
+                });
+                route.post("/orders", |Valid(order): Valid<NewOrder>| async move { Json(order) });
+            });
+        })
+        .with_middleware(|middleware, _| {
+            middleware.web(|web| {
+                web.append(inertia::middleware(Handle));
+            });
+        })
+        .create();
+    let invalid = app
+        .post("/orders")
+        .header("x-inertia", "true")
+        .header("referer", "/orders")
+        .form([("qty", "abc"), ("name", ""), ("price", "free")])
+        .await;
+    let page = app
+        .get("/orders")
+        .header("x-inertia", "true")
+        .with_cookies_from(&invalid)
+        .await;
+    page.assert_inertia().equals(
+        "errors",
+        json!({
+            "qty": "The qty field must be an integer.",
+            "name": "The name field is required.",
+            "price": "The price field must be an integer.",
+        }),
+    );
+    assert_eq!(error_fields(&page.json()["props"]["errors"]), ["qty", "name", "price"]);
+}
+
 #[derive(Debug, Deserialize, Validate)]
 #[validate(anyone)]
 struct ChangePassword {

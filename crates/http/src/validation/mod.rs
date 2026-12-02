@@ -1467,6 +1467,9 @@ impl Rules {
                     })
                     .copied();
 
+                if decode_failure.is_some() {
+                    validation.remember_decode_failure(&path);
+                }
                 match decode_failure {
                     Some(DecodeFailure::MissingOrNull) => {
                         let missing_or_null = if raw_value.is_some() {
@@ -2246,6 +2249,7 @@ fn validate_decoded_entry<'a>(
 ) -> std::pin::Pin<Box<dyn Future<Output = crate::Result<()>> + Send + 'a>> {
     Box::pin(async move {
         if let Some(&failure) = ctx.failed_paths.get(entry_path) {
+            validation.remember_decode_failure(entry_path);
             if let Some(rules) = each_rules {
                 let (decoded_for_err, filter): (Decoded<'_>, fn(&Rule) -> bool) = match failure {
                     DecodeFailure::MissingOrNull => (
@@ -2837,9 +2841,15 @@ pub(crate) struct Validation {
     stopped: Vec<String>,
     presentations: IndexMap<String, Presentation>,
     submitted_paths: IndexMap<String, String>,
+    decode_failure_slots: HashMap<String, (usize, usize)>,
 }
 
 impl Validation {
+    fn remember_decode_failure(&mut self, path: &str) {
+        let slot = (self.errors.errors().len(), self.decode_failure_slots.len());
+        self.decode_failure_slots.entry(path.to_owned()).or_insert(slot);
+    }
+
     fn remember_presentation(&mut self, path: &str, presentation: &Presentation) {
         if presentation.label.is_some() || presentation.invalid.is_some() {
             self.presentations.insert(path.to_owned(), presentation.clone());
@@ -2858,8 +2868,10 @@ impl Validation {
     }
 
     /// Merges decode errors for fields without rule errors and outside stopped parents, formatted
-    /// with the field presentations gathered from the final rules.
+    /// with the field presentations gathered from the final rules. Each error takes its field's
+    /// place among the rule errors, as Laravel validates fields in the order the rules declare them.
     pub(crate) fn merge_decode_errors(&mut self, errors: Vec<DecodeError>) {
+        let mut placed: Vec<(usize, usize)> = Vec::new();
         for error in errors {
             if self.errors.is_full() {
                 break;
@@ -2879,7 +2891,14 @@ impl Validation {
             }
             let presentation = self.presentations.get(&field).unwrap_or(&DEFAULT_PRESENTATION);
             let rendered = error.message.render(&field, presentation, None);
-            add_error(&mut self.errors, &field, rendered);
+            match self.decode_failure_slots.get(&field) {
+                Some(&slot) if !self.errors.errors().contains_key(&field) => {
+                    let index = slot.0 + placed.iter().filter(|&&earlier| earlier < slot).count();
+                    self.errors.insert(index, field, rendered);
+                    placed.push(slot);
+                }
+                _ => add_error(&mut self.errors, &field, rendered),
+            }
         }
     }
 
