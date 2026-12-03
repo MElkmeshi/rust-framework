@@ -355,8 +355,6 @@ fn unknown_rule(ident: &syn::Ident) -> syn::Error {
 /// What to write instead of a rule from other validation libraries that has no built-in here.
 fn rule_alternative(name: &str) -> Option<&'static str> {
     Some(match name {
-        "min" => "use `min_length`, `min_items` or `min_value`",
-        "max" => "use `max_length`, `max_items` or `max_value`",
         "in" => "use `one_of`",
         "not_in" => "use `not_one_of`",
         "nullable" => "declare the field as `Option<T>`",

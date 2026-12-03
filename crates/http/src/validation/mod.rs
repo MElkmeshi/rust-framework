@@ -44,6 +44,7 @@ pub use query::{Lenient, Query, QueryInput};
 mod request;
 mod responses;
 mod rules;
+mod sizes;
 mod text;
 #[doc(hidden)]
 pub mod typed;
@@ -678,6 +679,8 @@ pub struct Field<'a> {
     is_option: bool,
     pub(super) confirm: Option<&'a dyn ConfirmOps>,
     failed_paths: &'a HashMap<String, DecodeFailure>,
+    /// Every rule on this field, so a rule can read the others, as Laravel's size rules do.
+    field_rules: &'a [Rule],
 }
 
 impl std::fmt::Debug for Field<'_> {
@@ -1493,6 +1496,7 @@ impl Rules {
                             is_option,
                             confirm: None,
                             failed_paths: ctx.failed_paths,
+                            field_rules: &[],
                         };
                         if definition.sometimes && !field.is_present() {
                             continue;
@@ -1528,6 +1532,7 @@ impl Rules {
                             is_option,
                             confirm: None,
                             failed_paths: ctx.failed_paths,
+                            field_rules: &[],
                         };
                         validate_matching_rules(
                             &definition.rules,
@@ -1567,6 +1572,7 @@ impl Rules {
                     is_option,
                     confirm,
                     failed_paths: ctx.failed_paths,
+                    field_rules: &[],
                 };
                 if definition.sometimes && !field.is_present() {
                     continue;
@@ -2280,6 +2286,7 @@ fn validate_decoded_entry<'a>(
                     is_option: nullable_items,
                     confirm: None,
                     failed_paths: ctx.failed_paths,
+                    field_rules: &[],
                 };
                 validate_matching_rules(rules, nullable_items, &item, validation, filter).await?;
             }
@@ -2313,6 +2320,7 @@ fn validate_decoded_entry<'a>(
                 is_option: entry_nullable,
                 confirm: None,
                 failed_paths: ctx.failed_paths,
+                field_rules: &[],
             };
             if !validate_rules(rules, entry_nullable, &item, validation).await? {
                 return Ok(());
@@ -2417,6 +2425,7 @@ impl Schema {
                                 is_option: true,
                                 confirm: None,
                                 failed_paths: ctx.failed_paths,
+                                field_rules: &[],
                             };
                             validate_rules(rules, true, &item, validation).await?;
                         }
@@ -2518,6 +2527,7 @@ impl Schema {
                         is_option: false,
                         confirm: None,
                         failed_paths: ctx.failed_paths,
+                        field_rules: &[],
                     };
                     if !validate_rules(rules, false, &item, validation).await? {
                         return Ok(());
@@ -2559,6 +2569,7 @@ impl Schema {
                         is_option: false,
                         confirm: None,
                         failed_paths: ctx.failed_paths,
+                        field_rules: &[],
                     };
                     validate_rules(rules, false, &item, validation).await?;
                     Ok(())
@@ -2584,6 +2595,7 @@ impl Schema {
                         is_option: false,
                         confirm: None,
                         failed_paths: ctx.failed_paths,
+                        field_rules: &[],
                     };
                     validate_rules(&[Rule::__password()], false, &item, validation).await?;
                     Ok(())
@@ -3013,6 +3025,10 @@ async fn validate_matching_rules(
     validation: &mut Validation,
     filter: fn(&Rule) -> bool,
 ) -> crate::Result<bool> {
+    let field = &Field {
+        field_rules: rules,
+        ..*field
+    };
     let bail = rules.iter().any(Rule::is_bail);
     for rule in rules {
         if !filter(rule) {

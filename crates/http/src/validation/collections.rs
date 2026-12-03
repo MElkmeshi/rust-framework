@@ -175,7 +175,7 @@ fn decoded_item_count(field: &Field<'_>) -> Option<usize> {
     }
 }
 
-fn raw_or_decoded_item_count(field: &Field<'_>) -> Option<usize> {
+pub(super) fn raw_or_decoded_item_count(field: &Field<'_>) -> Option<usize> {
     if field.value.is_some() {
         raw_item_count(field.value)
     } else {

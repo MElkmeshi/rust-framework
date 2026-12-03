@@ -20,5 +20,6 @@ mod validation_numeric;
 mod validation_patterns;
 mod validation_rules;
 mod validation_shapes;
+mod validation_sizes;
 mod validation_time;
 mod validation_transforms;

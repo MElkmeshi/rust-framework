@@ -260,6 +260,14 @@ enum Kind {
     Extensions(Vec<String>),
     MinKilobytes(usize),
     MaxKilobytes(usize),
+
+    Min(Number),
+    Max(Number),
+    Size(Number),
+    SizeBetween {
+        min: Number,
+        max: Number,
+    },
 }
 
 impl Rule {
@@ -1085,6 +1093,73 @@ impl Rule {
         Self::new(Kind::MaxKilobytes(max))
     }
 
+    /// Requires a size of at least `min`, measured as Laravel's `min` rule measures it.
+    ///
+    /// The rule suits a field whose type doesn't say what to measure, such as a
+    /// `serde_json::Value`. A field of a numeric type, or with the [`Rule::decimal`] rule, compares
+    /// its number. Otherwise an array or object counts its entries, an uploaded file measures its
+    /// kilobytes, and any other value counts the characters of its text, so the JSON number `12`
+    /// has a size of 2, `true` a size of 1, and null a size of 0.
+    ///
+    /// The message names the same unit as Laravel's: none for a number, `items` for a field of a
+    /// `Vec`, set, map, or struct type or with the [`Rule::list`] or [`Rule::allowed_keys`] rule,
+    /// `kilobytes` for an uploaded file, and `characters` for everything else, including an
+    /// untyped array. When the field's type is known, [`Rule::min_value`], [`Rule::min_length`],
+    /// [`Rule::min_items`], and [`Rule::min_kilobytes`] say what they measure.
+    ///
+    /// ```
+    /// # async fn example() -> laravel::Result<()> {
+    /// use laravel::validation::{Rule, Rules, ValidationError};
+    /// use serde_json::json;
+    ///
+    /// let rules = Rules::new().field("code", [Rule::min(3)]);
+    /// let input = serde_json::from_value(json!({ "code": 12 }))?;
+    /// let Err(ValidationError::Invalid(errors)) = rules.validate(&input).await else {
+    ///     unreachable!();
+    /// };
+    ///
+    /// assert_eq!(errors.errors()["code"], ["The code field must be at least 3 characters."]);
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub fn min(min: impl Into<Number>) -> Self {
+        Self::new(Kind::Min(min.into()))
+    }
+
+    /// Allows a size of at most `max`, measured as for [`Rule::min`].
+    ///
+    /// ```
+    /// use laravel::validation::{Rule, Rules};
+    /// let rules = Rules::new().field("note", [Rule::max(255)]);
+    /// ```
+    pub fn max(max: impl Into<Number>) -> Self {
+        Self::new(Kind::Max(max.into()))
+    }
+
+    /// Requires a size of exactly `size`, measured as for [`Rule::min`].
+    ///
+    /// ```
+    /// use laravel::validation::{Rule, Rules};
+    /// let rules = Rules::new().field("pin", [Rule::size(4)]);
+    /// ```
+    pub fn size(size: impl Into<Number>) -> Self {
+        Self::new(Kind::Size(size.into()))
+    }
+
+    /// Requires a size from `min` through `max`, measured as for [`Rule::min`]. This is
+    /// Laravel's `between` rule. [`Rule::between`] always compares numbers.
+    ///
+    /// ```
+    /// use laravel::validation::{Rule, Rules};
+    /// let rules = Rules::new().field("nickname", [Rule::size_between(2, 20)]);
+    /// ```
+    pub fn size_between(min: impl Into<Number>, max: impl Into<Number>) -> Self {
+        Self::new(Kind::SizeBetween {
+            min: min.into(),
+            max: max.into(),
+        })
+    }
+
     /// Requires a nonempty value when another field has a given value.
     ///
     /// A string matches only the exact same string. A boolean or number also matches input that
@@ -1443,6 +1518,18 @@ impl Rule {
         }
     }
 
+    /// Whether this rule makes Laravel's size rules compare the field as a number, as Laravel's
+    /// `decimal` rule does.
+    pub(super) const fn declares_number(&self) -> bool {
+        matches!(self.kind, Kind::Decimal(_) | Kind::DecimalBetween(..))
+    }
+
+    /// Whether this rule makes Laravel's size rules report the field's size in items, as Laravel's
+    /// `array` and `list` rules do.
+    pub(super) const fn declares_array(&self) -> bool {
+        matches!(self.kind, Kind::List | Kind::AllowedKeys(_))
+    }
+
     pub(super) const fn queries_database(&self) -> bool {
         matches!(self.kind, Kind::Database(_))
     }
@@ -1538,7 +1625,7 @@ impl Kind {
             accepted, all_empty, all_filled, all_present, any_empty, any_filled, any_present, declined,
             decoded_accepted, decoded_declined, empty, filled, missing, present,
         };
-        use super::{collections, dates, files, numeric, presence, text};
+        use super::{collections, dates, files, numeric, presence, sizes, text};
         let failure = match self {
             Self::Bail => None,
             Self::Custom(rule) => return rule.0.validate(field).await,
@@ -1695,6 +1782,11 @@ impl Kind {
             Self::Extensions(extensions) => files::extensions(field, extensions),
             Self::MinKilobytes(min) => files::min_kilobytes(field, *min),
             Self::MaxKilobytes(max) => files::max_kilobytes(field, *max),
+
+            Self::Min(min) => sizes::min(field, min),
+            Self::Max(max) => sizes::max(field, max),
+            Self::Size(size) => sizes::size(field, size),
+            Self::SizeBetween { min, max } => sizes::between(field, min, max),
         };
         failure.map_or(Ok(()), |failure| Err(RuleError::invalid(field.message(&failure))))
     }
@@ -1810,6 +1902,10 @@ impl Kind {
             | Self::Extensions(_)
             | Self::MinKilobytes(_)
             | Self::MaxKilobytes(_)
+            | Self::Min(_)
+            | Self::Max(_)
+            | Self::Size(_)
+            | Self::SizeBetween { .. }
             | Self::Database(_) => false,
         }
     }

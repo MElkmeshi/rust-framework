@@ -48,6 +48,8 @@ fn inline_messages_and_each_chained_settings_expand_cleanly() {
             scores: Vec<u32>,
             #[validate(each.label("address").invalid("Send an address."))]
             addresses: Vec<Address>,
+            #[validate(min(3).message("Send at least :min."), size_between(2, 4.5))]
+            code: serde_json::Value,
         }
     ))
     .unwrap()
@@ -59,6 +61,8 @@ fn inline_messages_and_each_chained_settings_expand_cleanly() {
         "Rule :: custom (Slug) . message (\"Use lowercase.\")",
         ". label (\"title\" , \"article title\") . invalid (\"title\" , \"Send text.\")",
         "Rule :: max_items (10usize) . message (\"Choose at most :max tags.\")",
+        "Rule :: min (3u128) . message (\"Send at least :min.\")",
+        "Rule :: size_between (2u128 , 4.5)",
         ". item_label (\"tags\" , \"tag\") . item_invalid (\"tags\" , \"Send text for each tag.\")",
         ". item_label (\"scores\" , \"score\") . item_invalid (\"scores\" , \"Enter a whole number.\")",
         ". each :: < Address > (\"addresses\") . item_label (\"addresses\" , \"address\") . item_invalid (\"addresses\" , \"Send an address.\")",
@@ -232,10 +236,7 @@ fn misuse_names_the_expected_syntax_or_the_intended_rule() {
             quote!(#[validate(max_lenght)]),
             "validation rule `max_lenght` doesn't exist; did you mean `max_length`?",
         ),
-        (
-            quote!(#[validate(min)]),
-            "validation rule `min` doesn't exist; use `min_length`, `min_items` or `min_value`",
-        ),
+        (quote!(#[validate(min)]), "expected `min(10)`"),
         (
             quote!(#[validate(length = 40)]),
             "validation rule `length` doesn't exist",
@@ -244,10 +245,7 @@ fn misuse_names_the_expected_syntax_or_the_intended_rule() {
             quote!(#[validate(max_lenght = 40)]),
             "validation rule `max_lenght` doesn't exist; did you mean `max_length`?",
         ),
-        (
-            quote!(#[validate(size = "large")]),
-            "validation rule `size` doesn't exist",
-        ),
+        (quote!(#[validate(size = "large")]), "expected `size(10)`"),
         (
             quote!(#[validate(slug = Slug)]),
             "custom rules don't take a name; attach `.message(\"...\")` directly to the rule",
@@ -668,6 +666,14 @@ fn rejects_rules_it_cannot_apply_reliably() {
             "expected a finite numeric literal",
         ),
         (quote!(#[validate(between(1))] value: u32), "expected `between(1, 10)`"),
+        (
+            quote!(#[validate(max("255"))] value: serde_json::Value),
+            "expected a finite numeric literal",
+        ),
+        (
+            quote!(#[validate(size_between(2))] value: serde_json::Value),
+            "expected `size_between(1, 10)`",
+        ),
         (
             quote!(#[validate(between(1, 2, 3))] value: u32),
             "expected `between(1, 10)`",

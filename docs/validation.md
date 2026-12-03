@@ -1470,6 +1470,41 @@ A text format such as CSV has nothing in its contents that identifies it, so `mi
 
 The [`LimitUploads`](middleware.md#body-size) middleware rejects a form that's too large before validation reads it, so set its limit above your largest `max_kilobytes`.
 
+<a name="sizes-of-untyped-values"></a>
+### Sizes of untyped values
+
+The rules above name what they measure, which the field's type usually makes clear. A field whose type doesn't say, such as a `serde_json::Value` that a client may send as text, a number, or a list, can use Laravel's `min`, `max`, and `size` rules instead. They pick what to measure from the field, and report Laravel's messages:
+
+```rust
+use serde_json::Value;
+
+#[laravel::input]
+pub struct UpdateProfile {
+    #[validate(required, min(3), max(64))]
+    nickname: Value,
+    #[validate(list, size_between(1, 5))]
+    favorites: Option<Value>,
+}
+```
+
+| Attribute | Passes when the value's size is |
+| --- | --- |
+| `min(3)` | At least 3 |
+| `max(64)` | At most 64 |
+| `size(4)` | Exactly 4 |
+| `size_between(1, 5)` | From 1 to 5, inclusive |
+
+The size of a value is:
+
+- The number itself, for a field of a numeric type, such as `u32` or `Decimal`, or a field with the `decimal` rule.
+- The number of entries, for an array or object.
+- The size in kilobytes, for an uploaded file.
+- Otherwise, the number of characters in the value's text. A JSON number counts its characters, so `12` has a size of 2. `true` has a size of 1, and `false` and `null` have a size of 0.
+
+The message names the same unit, as Laravel's does: none for a number ("must be at least 3"), "items" for a field of a `Vec`, set, map, or struct type, or with the `list` or `allowed_keys` rule, "kilobytes" for a file, and "characters" for anything else. An untyped array without `list` or `allowed_keys` counts its entries but says "characters", just as Laravel does for an array without its `array` rule.
+
+`between` always compares numbers, so Laravel's `between` rule is `size_between` here.
+
 <a name="conditional-rules"></a>
 ## Conditional rules
 

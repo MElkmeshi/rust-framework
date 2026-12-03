@@ -143,6 +143,10 @@ pub(super) const BUILTINS: &[Builtin] = {
         rule("extensions", Choices),
         rule("min_kilobytes", Count),
         rule("max_kilobytes", Count),
+        rule("min", Number),
+        rule("max", Number),
+        rule("size", Number),
+        rule("size_between", Bounds),
     ]
 };
 
@@ -456,7 +460,7 @@ impl Arguments {
                 let [min, max] = bounds.as_slice() else {
                     return Err(usage(span));
                 };
-                quote!(#rule::between(#min, #max))
+                quote!(#rule::#ident(#min, #max))
             }
             (Self::Range, Shape::Listed(content)) => match counts(&content).map_err(fix)?.as_slice() {
                 [min, max] if min <= max => quote!(#rule::#ident(#min, #max)),

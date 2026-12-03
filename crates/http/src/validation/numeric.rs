@@ -324,6 +324,13 @@ fn numeric(field: &Field<'_>, check: impl FnOnce(Decimal) -> Option<Message>) ->
     }
 }
 
+impl Number {
+    /// How `value` compares with this number, or `None` when this number is NaN or infinite.
+    pub(super) fn compared_with(&self, value: &Decimal) -> Option<Ordering> {
+        self.decimal.as_ref().map(|bound| value.compare(bound))
+    }
+}
+
 fn at_least(value: &Decimal, bound: &Number) -> bool {
     bound.decimal.as_ref().is_some_and(|bound| value.compare(bound).is_ge())
 }
