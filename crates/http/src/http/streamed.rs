@@ -261,7 +261,7 @@ impl JsonStream {
             .enumerate()
             .map(|(index, item)| {
                 let item = item.map_err(failed)?;
-                let json = serde_json::to_vec(&item).map_err(|error| {
+                let json = super::json::to_vec(&item).map_err(|error| {
                     failed(crate::error::fail(format!(
                         "a streamed JSON item can't be serialized: {error}"
                     )))

@@ -44,6 +44,11 @@ pub struct App {
     /// service might add `utm_source` to every link.
     #[env("APP_SIGNED_URL_IGNORE", separator = ",")]
     pub signed_url_ignore: Vec<String>,
+    /// Whether JSON responses print floats as PHP's `json_encode` does, so a whole float such as
+    /// `3500.0` prints as `3500`. Turn it on when clients written against a PHP Laravel API
+    /// read such numbers as integers. See [`PhpFormatter`](crate::json::PhpFormatter).
+    #[env("APP_PHP_JSON_NUMBERS", default = false)]
+    pub php_json_numbers: bool,
     /// The application's root directory, which holds the `public`, `storage`, and `resources`
     /// directories. Relative paths given to [`File`](crate::http::File) resolve against it too.
     /// Set it when the application doesn't start from its root directory, such as under a
@@ -179,6 +184,7 @@ impl fmt::Debug for App {
             .field("previous_keys", &format!("[{} redacted]", self.previous_keys.len()))
             .field("cipher", &self.cipher)
             .field("signed_url_ignore", &self.signed_url_ignore)
+            .field("php_json_numbers", &self.php_json_numbers)
             .field("base_path", &self.base_path)
             .field("laravel_cloud", &self.laravel_cloud)
             .finish()

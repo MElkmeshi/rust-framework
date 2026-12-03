@@ -5,6 +5,7 @@ use http::{HeaderValue, StatusCode, header};
 use serde::Serialize;
 
 use crate::error::Error;
+use crate::json::PhpFormatter;
 
 /// A JSON request body deserialized into `T`, or a JSON response serialized from `T`.
 ///
@@ -55,7 +56,7 @@ impl<T> From<T> for Json<T> {
 
 impl<T: Serialize> IntoResponse for Json<T> {
     fn into_response(self) -> Response {
-        match serde_json::to_vec(&self.0) {
+        match to_vec(&self.0) {
             Ok(body) => {
                 let mut response = axum::response::Response::new(axum::body::Body::from(body));
                 response
@@ -66,4 +67,20 @@ impl<T: Serialize> IntoResponse for Json<T> {
             Err(error) => Error::new(StatusCode::INTERNAL_SERVER_ERROR, error).into_response(),
         }
     }
+}
+
+/// Serializes a response's JSON body, printing floats as PHP does when the application's
+/// `php_json_numbers` is on.
+pub(crate) fn to_vec<T: ?Sized + Serialize>(value: &T) -> serde_json::Result<Vec<u8>> {
+    use crate::context::Internals as _;
+
+    let php_numbers = crate::context::Context::with_current(|context| context.config().app.php_json_numbers);
+
+    if php_numbers != Some(true) {
+        return serde_json::to_vec(value);
+    }
+
+    let mut body = Vec::with_capacity(128);
+    value.serialize(&mut serde_json::Serializer::with_formatter(&mut body, PhpFormatter))?;
+    Ok(body)
 }

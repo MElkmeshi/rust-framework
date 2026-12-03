@@ -3,6 +3,7 @@
 - [Introduction](#introduction)
 - [Creating responses](#creating-responses)
     - [Strings and JSON](#strings-and-json)
+    - [Numbers in JSON](#numbers-in-json)
     - [HTML](#html)
     - [Inertia](#inertia)
     - [Created and no content](#created-and-no-content)
@@ -94,6 +95,33 @@ pub async fn index() -> laravel::Result<Json<Vec<User>>> {
 ```
 
 Any field marked `#[serde(skip)]` is left out of the JSON output. Your application's `User` model skips its `password` and `remember_token` fields this way, so they aren't exposed in JSON responses.
+
+<a name="numbers-in-json"></a>
+### Numbers in JSON
+
+Rust prints a whole `f64` with a fraction, so `3500.0` reaches the client as `3500.0`. PHP's `json_encode` prints the same number as `3500`. When your API replaces a PHP Laravel application, its existing clients may read such numbers as integers, and a mobile app that parses `3500.0` into an `int` fails. To print every float the way PHP does, set `APP_PHP_JSON_NUMBERS` in your `.env` file:
+
+```ini
+APP_PHP_JSON_NUMBERS=true
+```
+
+`Json`, `Created`, and `JsonStream` responses then print `3500.0` as `3500`, `0.00001` as `1.0e-5`, and `1e20` as `1.0e+20`, exactly as a PHP Laravel API would. Integers, strings, and every other value print as before.
+
+To change only some fields instead, serialize them with `laravel::json::php_float`, which writes a whole float as an integer. Use `php_float::option` for an `Option<f64>`:
+
+```rust
+use laravel::prelude::*;
+
+#[derive(Serialize)]
+pub struct Invoice {
+    #[serde(with = "laravel::json::php_float")]
+    pub total: f64,
+    #[serde(with = "laravel::json::php_float::option")]
+    pub discount: Option<f64>,
+}
+```
+
+An `Invoice` with a `total` of `3500.0` and a `discount` of `Some(250.0)` serializes as `{"total":3500,"discount":250}`, whether or not `APP_PHP_JSON_NUMBERS` is set. To write JSON this way anywhere else, such as in a cache entry, pass `laravel::json::PhpFormatter` to `serde_json::Serializer::with_formatter`.
 
 <a name="html"></a>
 ### HTML

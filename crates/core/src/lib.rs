@@ -32,6 +32,7 @@ pub mod hash;
 pub mod html;
 #[doc(hidden)]
 pub mod http;
+pub mod json;
 pub mod lottery;
 #[doc(hidden)]
 pub mod mail;

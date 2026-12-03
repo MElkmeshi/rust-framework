@@ -103,6 +103,7 @@ pub mod head;
 pub mod http;
 #[cfg(feature = "inertia")]
 pub mod inertia;
+pub mod json;
 pub mod lottery;
 pub mod mail;
 #[cfg(feature = "database")]

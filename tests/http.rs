@@ -755,6 +755,92 @@ async fn json_that_cant_be_serialized_is_a_reported_failure() {
         .assert_json(json!({ "message": "Server Error" }));
 }
 
+#[derive(serde::Serialize)]
+struct Invoice {
+    #[serde(with = "laravel::json::php_float")]
+    total: f64,
+    #[serde(with = "laravel::json::php_float::option")]
+    discount: Option<f64>,
+    #[serde(with = "laravel::json::php_float::option")]
+    refund: Option<f64>,
+    rate: f64,
+}
+
+fn numbers_app(php_json_numbers: bool) -> Application {
+    Application::configure()
+        .replace_env(Env::default())
+        .with_config(move |config, _| {
+            config.app.php_json_numbers = php_json_numbers;
+        })
+        .with_routing(|routing, _| {
+            routing.api(|route: &mut Router| {
+                route.get("/numbers", || async {
+                    Json(json!({
+                        "total": 3500.0,
+                        "rate": 10.5,
+                        "count": 3,
+                        "tiny": 0.000_01,
+                        "huge": 1e20,
+                        "zero": -0.0,
+                    }))
+                });
+                route.get("/created", || async {
+                    laravel::http::Created(json!({ "total": 3500.0 }))
+                });
+                route.get("/stream", || async {
+                    laravel::http::JsonStream::new(laravel::stream::iter([1.0, 2.5]))
+                });
+                route.get("/invoice", || async {
+                    Json(Invoice {
+                        total: 3500.0,
+                        discount: Some(250.0),
+                        refund: None,
+                        rate: 1.0,
+                    })
+                });
+            });
+        })
+        .create()
+}
+
+#[tokio::test]
+async fn json_numbers_print_as_serde_json_prints_them_by_default() {
+    let app = numbers_app(false);
+
+    assert_eq!(
+        app.get("/api/numbers").await.assert_ok().text(),
+        r#"{"total":3500.0,"rate":10.5,"count":3,"tiny":0.00001,"huge":1e+20,"zero":-0.0}"#
+    );
+    assert_eq!(app.get("/api/stream").await.assert_ok().text(), "[1.0,2.5]");
+}
+
+#[tokio::test]
+async fn json_numbers_may_print_as_php_prints_them() {
+    let app = numbers_app(true);
+
+    assert_eq!(
+        app.get("/api/numbers").await.assert_ok().text(),
+        r#"{"total":3500,"rate":10.5,"count":3,"tiny":1.0e-5,"huge":1.0e+20,"zero":-0}"#
+    );
+    assert_eq!(
+        app.get("/api/created").await.assert_status(201).text(),
+        r#"{"total":3500}"#
+    );
+    assert_eq!(app.get("/api/stream").await.assert_ok().text(), "[1,2.5]");
+    assert_eq!(
+        app.get("/api/invoice").await.assert_ok().text(),
+        r#"{"total":3500,"discount":250,"refund":null,"rate":1}"#
+    );
+}
+
+#[tokio::test]
+async fn whole_float_fields_may_print_without_a_fraction() {
+    assert_eq!(
+        numbers_app(false).get("/api/invoice").await.assert_ok().text(),
+        r#"{"total":3500,"discount":250,"refund":null,"rate":1.0}"#
+    );
+}
+
 #[tokio::test]
 async fn the_timeout_closest_to_the_route_wins() {
     use laravel::http::middleware::{TimedOut, Timeout};
