@@ -5,11 +5,14 @@ use std::sync::{Arc, Weak};
 use std::time::Duration;
 
 use jiff::Timestamp;
+use tokio::sync::OnceCell;
 
 use super::{Store, add_to_integer};
 use crate::config::cache::DatabaseStore as DatabaseStoreConfig;
 use crate::container::Container;
-use crate::db::{AnyConnection, Builder, DatabaseManager, Driver, Values, col, values};
+use crate::db::{
+    AnyConnection, AnyRow, Builder, DatabaseManager, Decode, Driver, TimeColumn, Value, Values, col, values,
+};
 use crate::error::Result;
 
 pub(super) struct DatabaseStore {
@@ -19,6 +22,8 @@ pub(super) struct DatabaseStore {
     lock_connection: Option<String>,
     lock_table: String,
     prune_every: Option<Duration>,
+    value_expirations: OnceCell<TimeColumn>,
+    lock_expirations: OnceCell<TimeColumn>,
     /// When this process next checks whether a prune is due, in seconds on the application's clock.
     next_prune_check: AtomicI64,
     /// The store itself, for the background prune task to own.
@@ -55,6 +60,8 @@ impl DatabaseStore {
             lock_connection: config.lock_connection.clone(),
             lock_table: config.lock_table.clone(),
             prune_every: config.prune_every.map(Duration::from),
+            value_expirations: OnceCell::new(),
+            lock_expirations: OnceCell::new(),
             next_prune_check: AtomicI64::new(0),
             this: this.clone(),
         }))
@@ -89,14 +96,53 @@ impl DatabaseStore {
         Ok(self.lock_connection()?.table(self.lock_table.as_str()))
     }
 
+    /// How the value table stores `expiration`: a timestamp in the framework's migration, and
+    /// Unix seconds in Laravel's. The store reads the column's type once.
+    async fn value_expirations(&self) -> Result<TimeColumn> {
+        let column = self
+            .value_expirations
+            .get_or_try_init(|| async { TimeColumn::detect(&self.connection()?, &self.table, "expiration").await })
+            .await?;
+
+        Ok(*column)
+    }
+
+    /// How the lock table stores `expiration`, read once.
+    async fn lock_expirations(&self) -> Result<TimeColumn> {
+        let column = self
+            .lock_expirations
+            .get_or_try_init(|| async {
+                TimeColumn::detect(&self.lock_connection()?, &self.lock_table, "expiration").await
+            })
+            .await?;
+
+        Ok(*column)
+    }
+
+    /// The current time, as the value table compares it.
+    async fn value_now(&self) -> Result<Value<'static>> {
+        Ok(self.value_expirations().await?.value(now()))
+    }
+
+    /// The current time, as the lock table compares it.
+    async fn lock_now(&self) -> Result<Value<'static>> {
+        Ok(self.lock_expirations().await?.value(now()))
+    }
+
     /// When a value written now with `ttl` expires.
-    fn value_expiration(&self, ttl: Duration) -> Result<Timestamp> {
-        Ok(expiration(ttl, self.connection()?.configuration().time_precision))
+    async fn value_expiration(&self, ttl: Duration) -> Result<Value<'static>> {
+        let column = self.value_expirations().await?;
+        let precision = column.precision(self.connection()?.configuration().time_precision);
+
+        Ok(column.value(expiration(ttl, precision)))
     }
 
     /// When a lock acquired now with `ttl` expires.
-    fn lock_expiration(&self, ttl: Duration) -> Result<Timestamp> {
-        Ok(expiration(ttl, self.lock_connection()?.configuration().time_precision))
+    async fn lock_expiration(&self, ttl: Duration) -> Result<Value<'static>> {
+        let column = self.lock_expirations().await?;
+        let precision = column.precision(self.lock_connection()?.configuration().time_precision);
+
+        Ok(column.value(expiration(ttl, precision)))
     }
 
     fn prune_when_due(&self) {
@@ -144,9 +190,12 @@ impl DatabaseStore {
     /// Delete expired rows in batches, until a batch comes back short, so no statement holds
     /// the table for long. Each batch deletes the keys it found only if they're still expired...
     async fn prune_expired(&self) -> Result<()> {
-        for table in [self.values()?, self.locks()?] {
+        for (table, now) in [
+            (self.values()?, self.value_now().await?),
+            (self.locks()?, self.lock_now().await?),
+        ] {
             loop {
-                let expired = table.clone().filter(col("expiration").le(now()));
+                let expired = table.clone().filter(col("expiration").le(now.clone()));
                 let keys: Vec<String> = expired.clone().limit(PRUNE_BATCH).pluck("key").await?;
                 expired.filter(col("key").is_in(&keys)).delete().await?;
                 if keys.len() < PRUNE_BATCH as usize {
@@ -167,15 +216,17 @@ impl Store for DatabaseStore {
             .select(["value", "expiration"])
             .into_query()
             .retry_on_lost_connection()
-            .select_one_as::<(String, Timestamp)>()
+            .select_one_as::<(String, Expiration)>()
             .await?;
-        let Some((value, expiration)) = row else {
+        let Some((value, Expiration(expiration))) = row else {
             return Ok(None);
         };
 
-        let now = now();
-        if expiration <= now {
-            values.filter(col("expiration").le(now)).delete().await?;
+        if expiration <= now() {
+            values
+                .filter(col("expiration").le(self.value_now().await?))
+                .delete()
+                .await?;
             return Ok(None);
         }
 
@@ -192,11 +243,11 @@ impl Store for DatabaseStore {
 
         values
             .clone()
-            .filter(col("key").eq(key) & col("expiration").le(now()))
+            .filter(col("key").eq(key) & col("expiration").le(self.value_now().await?))
             .delete()
             .await?;
         let inserted = values
-            .insert_or_ignore(values! { key: key, value: value, expiration: self.value_expiration(ttl)? })
+            .insert_or_ignore(values! { key: key, value: value, expiration: self.value_expiration(ttl).await? })
             .await?;
 
         Ok(inserted > 0)
@@ -211,9 +262,9 @@ impl Store for DatabaseStore {
                 .clone()
                 .select(["value", "expiration"])
                 .lock_for_update()
-                .first::<(String, Timestamp)>()
+                .first::<(String, Expiration)>()
                 .await?;
-            let Some((current, expires)) = row else {
+            let Some((current, Expiration(expires))) = row else {
                 return Ok(None);
             };
             if expires <= now() {
@@ -238,8 +289,12 @@ impl Store for DatabaseStore {
 
     async fn forget(&self, key: &str) -> Result<bool> {
         let values = self.values()?.filter(col("key").eq(key));
-        let now = now();
-        let removed = values.clone().filter(col("expiration").gt(now)).delete().await?;
+        let now = self.value_now().await?;
+        let removed = values
+            .clone()
+            .filter(col("expiration").gt(now.clone()))
+            .delete()
+            .await?;
         if removed > 0 {
             return Ok(true);
         }
@@ -262,8 +317,8 @@ impl Store for DatabaseStore {
 
         let swapped = self
             .values()?
-            .filter(col("key").eq(key) & col("value").eq(current) & col("expiration").gt(now()))
-            .update(values! { value: new, expiration: self.value_expiration(ttl)? })
+            .filter(col("key").eq(key) & col("value").eq(current) & col("expiration").gt(self.value_now().await?))
+            .update(values! { value: new, expiration: self.value_expiration(ttl).await? })
             .await?;
 
         Ok(swapped > 0)
@@ -272,8 +327,8 @@ impl Store for DatabaseStore {
     async fn touch(&self, key: &str, ttl: Duration) -> Result<bool> {
         let touched = self
             .values()?
-            .filter(col("key").eq(key) & col("expiration").gt(now()))
-            .update(values! { expiration: self.value_expiration(ttl)? })
+            .filter(col("key").eq(key) & col("expiration").gt(self.value_now().await?))
+            .update(values! { expiration: self.value_expiration(ttl).await? })
             .await?;
 
         Ok(touched > 0)
@@ -290,12 +345,12 @@ impl Store for DatabaseStore {
             .filter(col("key").is_in(keys))
             .into_query()
             .retry_on_lost_connection()
-            .select_as::<(String, String, Timestamp)>()
+            .select_as::<(String, String, Expiration)>()
             .await?;
         let now = now();
         let found: HashMap<String, String> = rows
             .into_iter()
-            .filter(|(_, _, expiration)| *expiration > now)
+            .filter(|(_, _, Expiration(expiration))| *expiration > now)
             .map(|(key, value, _)| (key, value))
             .collect();
 
@@ -316,10 +371,10 @@ impl Store for DatabaseStore {
             }
         }
 
-        let expiration = self.value_expiration(ttl)?;
+        let expiration = self.value_expiration(ttl).await?;
         let rows: Vec<Values> = unique
             .into_iter()
-            .map(|(key, value)| values! { key: key, value: value, expiration: expiration })
+            .map(|(key, value)| values! { key: key, value: value, expiration: expiration.clone() })
             .collect();
         self.values()?.upsert(rows, ["key"], ["value", "expiration"]).await?;
 
@@ -334,14 +389,14 @@ impl Store for DatabaseStore {
     async fn acquire_lock(&self, name: &str, owner: &str, ttl: Duration) -> Result<bool> {
         self.prune_when_due();
         let locks = self.locks()?;
-        let expiration = self.lock_expiration(ttl)?;
+        let expiration = self.lock_expiration(ttl).await?;
         let inserted = locks
-            .insert_or_ignore(values! { key: name, owner: owner, expiration: expiration })
+            .insert_or_ignore(values! { key: name, owner: owner, expiration: expiration.clone() })
             .await?;
 
         let acquired = inserted > 0
             || locks
-                .filter(col("key").eq(name) & col("expiration").le(now()))
+                .filter(col("key").eq(name) & col("expiration").le(self.lock_now().await?))
                 .update(values! { owner: owner, expiration: expiration })
                 .await?
                 > 0;
@@ -352,7 +407,7 @@ impl Store for DatabaseStore {
     async fn release_lock(&self, name: &str, owner: &str) -> Result<bool> {
         let released = self
             .locks()?
-            .filter(col("key").eq(name) & col("owner").eq(owner) & col("expiration").gt(now()))
+            .filter(col("key").eq(name) & col("owner").eq(owner) & col("expiration").gt(self.lock_now().await?))
             .delete()
             .await?;
 
@@ -368,8 +423,8 @@ impl Store for DatabaseStore {
     async fn refresh_lock(&self, name: &str, owner: &str, ttl: Duration) -> Result<bool> {
         let refreshed = self
             .locks()?
-            .filter(col("key").eq(name) & col("owner").eq(owner) & col("expiration").gt(now()))
-            .update(values! { expiration: self.lock_expiration(ttl)? })
+            .filter(col("key").eq(name) & col("owner").eq(owner) & col("expiration").gt(self.lock_now().await?))
+            .update(values! { expiration: self.lock_expiration(ttl).await? })
             .await?;
 
         Ok(refreshed > 0)
@@ -377,10 +432,22 @@ impl Store for DatabaseStore {
 
     async fn lock_owner(&self, name: &str) -> Result<Option<String>> {
         self.locks()?
-            .filter(col("key").eq(name) & col("expiration").gt(now()))
+            .filter(col("key").eq(name) & col("expiration").gt(self.lock_now().await?))
             .use_write_connection()
             .value("owner")
             .await
+    }
+}
+
+/// An expiration that the framework's migration stores as a timestamp, or Laravel's as Unix seconds.
+struct Expiration(Timestamp);
+
+impl Decode for Expiration {
+    fn decode(row: &AnyRow, index: usize) -> Result<Self> {
+        match Timestamp::decode(row, index) {
+            Ok(expiration) => Ok(Self(expiration)),
+            Err(_) => Ok(Self(Timestamp::from_second(i64::decode(row, index)?)?)),
+        }
     }
 }
 

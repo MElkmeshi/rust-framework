@@ -29,7 +29,8 @@ const TARGET: &str = crate::foundation::telemetry::CACHE_TARGET;
 /// again for a callback that returned `None`. Lifetimes in calendar units count from
 /// `laravel::now()` in UTC. Values expire on the application's clock, so time travel in tests
 /// expires them, except in the Redis store, which expires values on Redis's clock. The database
-/// store rounds expiration times up to its connection's time precision.
+/// store rounds expiration times up to its connection's time precision, or to whole seconds in a
+/// table that stores them as Unix seconds, as PHP Laravel's migration creates it.
 ///
 /// Each key the repository reads, writes, or removes, and each flush, logs a `debug` line on the
 /// `laravel::cache` target with the store's name, the key without the prefix, and `duration_ms`.

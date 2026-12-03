@@ -14,14 +14,25 @@ use crate::support::TempDir;
 const MINUTE: Duration = Duration::from_secs(60);
 const HOUR: Duration = Duration::from_secs(60 * 60);
 
-fn time(connection: &AnyConnection) -> &'static str {
-    match connection.driver() {
-        Driver::MySql | Driver::MariaDb => "DATETIME(6)",
-        _ => "TIMESTAMP(6)",
+/// Which migration created the cache tables.
+#[derive(Clone, Copy)]
+enum Layout {
+    /// The framework's migration, whose `expiration` columns are timestamps.
+    Framework,
+    /// Laravel's `cache` migration, whose `expiration` columns are integers of Unix seconds.
+    Laravel,
+}
+
+fn time(connection: &AnyConnection, layout: Layout) -> &'static str {
+    match (layout, connection.driver()) {
+        (Layout::Laravel, Driver::Sqlite) => "INTEGER",
+        (Layout::Laravel, _) => "BIGINT",
+        (Layout::Framework, Driver::MySql | Driver::MariaDb) => "DATETIME(6)",
+        (Layout::Framework, _) => "TIMESTAMP(6)",
     }
 }
 
-fn create_table(connection: &AnyConnection, table: &str) -> String {
+fn create_table(connection: &AnyConnection, table: &str, layout: Layout) -> String {
     let (key, value) = match connection.driver() {
         Driver::MySql | Driver::MariaDb => ("`key` VARCHAR(255) NOT NULL PRIMARY KEY", "`value` MEDIUMTEXT NOT NULL"),
         _ => ("\"key\" VARCHAR(255) NOT NULL PRIMARY KEY", "\"value\" TEXT NOT NULL"),
@@ -29,11 +40,11 @@ fn create_table(connection: &AnyConnection, table: &str) -> String {
 
     format!(
         "CREATE TABLE {table} ({key}, {value}, expiration {} NOT NULL)",
-        time(connection)
+        time(connection, layout)
     )
 }
 
-fn create_lock_table(connection: &AnyConnection, table: &str) -> String {
+fn create_lock_table(connection: &AnyConnection, table: &str, layout: Layout) -> String {
     let key = match connection.driver() {
         Driver::MySql | Driver::MariaDb => "`key` VARCHAR(255) NOT NULL PRIMARY KEY",
         _ => "\"key\" VARCHAR(255) NOT NULL PRIMARY KEY",
@@ -41,16 +52,20 @@ fn create_lock_table(connection: &AnyConnection, table: &str) -> String {
 
     format!(
         "CREATE TABLE {table} ({key}, owner VARCHAR(255) NOT NULL, expiration {} NOT NULL)",
-        time(connection)
+        time(connection, layout)
     )
 }
 
 async fn recreate_tables(connection: &AnyConnection, tables: &[&str]) -> laravel::Result<()> {
+    recreate_tables_with(connection, tables, Layout::Framework).await
+}
+
+async fn recreate_tables_with(connection: &AnyConnection, tables: &[&str], layout: Layout) -> laravel::Result<()> {
     for table in tables {
         let create = if table.ends_with("_locks") {
-            create_lock_table(connection, table)
+            create_lock_table(connection, table, layout)
         } else {
-            create_table(connection, table)
+            create_table(connection, table, layout)
         };
 
         connection
@@ -66,6 +81,15 @@ async fn recreate_tables(connection: &AnyConnection, tables: &[&str]) -> laravel
 /// An application whose default `database` store is `store` on `laravel_cache`, beside a `reports` store on
 /// `laravel_report_cache`. Both share `laravel_cache_locks`, and every table starts empty.
 async fn application(connection: ConnectionConfig, store: DatabaseStore) -> laravel::Result<Application> {
+    application_with(connection, store, Layout::Framework).await
+}
+
+/// The application of [`application`], with tables that `layout`'s migration created.
+async fn application_with(
+    connection: ConnectionConfig,
+    store: DatabaseStore,
+    layout: Layout,
+) -> laravel::Result<Application> {
     let app = Application::configure()
         .replace_env(Env::from_iter([("CACHE_STORE", "database")]))
         .with_config(move |config, _| {
@@ -87,9 +111,10 @@ async fn application(connection: ConnectionConfig, store: DatabaseStore) -> lara
         })
         .create();
 
-    recreate_tables(
+    recreate_tables_with(
         &db_connection(&app).await?,
         &["laravel_cache", "laravel_report_cache", "laravel_cache_locks"],
+        layout,
     )
     .await?;
 
@@ -121,8 +146,12 @@ async fn count_rows(app: &Application, table: &str) -> laravel::Result<i64> {
     Ok(count.unwrap_or_default())
 }
 
-async fn count_expired(app: &Application, table: &str) -> laravel::Result<i64> {
+async fn count_expired(app: &Application, table: &str, layout: Layout) -> laravel::Result<i64> {
     let now = app.scope(async || laravel::now().timestamp()).await;
+    let now = match layout {
+        Layout::Framework => db::Value::Timestamp(Some(now)),
+        Layout::Laravel => db::Value::BigInteger(Some(now.as_second())),
+    };
     let connection = db_connection(app).await?;
     let placeholder = if connection.driver() == Driver::Postgres {
         "$1"
@@ -140,7 +169,7 @@ async fn count_expired(app: &Application, table: &str) -> laravel::Result<i64> {
     Ok(count.unwrap_or_default())
 }
 
-async fn store_contract(app: &Application) -> laravel::Result<()> {
+async fn store_contract(app: &Application, layout: Layout) -> laravel::Result<()> {
     let cache = store(app, "database").await?;
     let reports = store(app, "reports").await?;
     crate::cache::store_contract(app, &cache).await?;
@@ -167,23 +196,27 @@ async fn store_contract(app: &Application) -> laravel::Result<()> {
     );
     cache.lock("shared", MINUTE).force_release().await?;
 
-    prune_contract(app, &cache).await?;
+    prune_contract(app, &cache, layout).await?;
     app.travel_back();
     Ok(())
 }
 
-async fn prune_contract(app: &Application, cache: &Repository) -> laravel::Result<()> {
+async fn prune_contract(app: &Application, cache: &Repository, layout: Layout) -> laravel::Result<()> {
     let expiring: Vec<(String, i64)> = (0..1500).map(|n| (format!("expiring:{n}"), n)).collect();
     cache.put_many(expiring, Duration::from_secs(1)).await?;
     cache.put("kept", true, HOUR).await?;
     assert!(cache.lock("expiring", Duration::from_secs(1)).acquire().await?);
     app.travel(Duration::from_secs(2));
-    assert!(count_expired(app, "laravel_cache").await? >= 1500);
+    assert!(count_expired(app, "laravel_cache", layout).await? >= 1500);
 
     cache.prune().await?;
 
-    assert_eq!(count_expired(app, "laravel_cache").await?, 0, "every batch was pruned");
-    assert_eq!(count_expired(app, "laravel_cache_locks").await?, 0);
+    assert_eq!(
+        count_expired(app, "laravel_cache", layout).await?,
+        0,
+        "every batch was pruned"
+    );
+    assert_eq!(count_expired(app, "laravel_cache_locks", layout).await?, 0);
     assert_eq!(cache.get::<bool>("kept").await?, Some(true));
     Ok(())
 }
@@ -195,7 +228,90 @@ async fn sqlite_stores_values_in_their_tables() -> laravel::Result<()> {
     connection.max_connections = 1;
     let app = application(connection, DatabaseStore::new().without_pruning()).await?;
 
-    app.scope(async || store_contract(&app).await).await
+    app.scope(async || store_contract(&app, Layout::Framework).await).await
+}
+
+#[tokio::test]
+async fn sqlite_stores_values_in_laravels_tables() -> laravel::Result<()> {
+    let directory = TempDir::new("cache-sqlite-laravel");
+    let mut connection = sqlite(&directory);
+    connection.max_connections = 1;
+    let app = application_with(connection, DatabaseStore::new().without_pruning(), Layout::Laravel).await?;
+
+    app.scope(async || store_contract(&app, Layout::Laravel).await).await
+}
+
+#[tokio::test]
+async fn laravels_tables_hold_expirations_in_unix_seconds() -> laravel::Result<()> {
+    let directory = TempDir::new("cache-sqlite-laravel-rows");
+    let app = application_with(
+        sqlite(&directory),
+        DatabaseStore::new().without_pruning(),
+        Layout::Laravel,
+    )
+    .await?;
+    app.travel_to("2026-10-12T12:00:00Z".parse::<laravel::time::Timestamp>()?);
+
+    let cache = store(&app, "database").await?;
+    app.scope(async || {
+        cache.put("user", 1, MINUTE).await?;
+        cache.lock("job", HOUR).acquire().await
+    })
+    .await?;
+
+    let connection = db_connection(&app).await?;
+    for (table, expiration) in [("laravel_cache", 1791806460_i64), ("laravel_cache_locks", 1791810000)] {
+        let row = connection
+            .query(db::sqlx::AssertSqlSafe(format!(
+                "SELECT expiration, typeof(expiration) FROM {table}"
+            )))
+            .select_one()
+            .await?
+            .expect("a row is stored");
+        assert_eq!(row.try_get::<i64>(0_usize)?, expiration, "{table}");
+        assert_eq!(row.try_get::<String>(1_usize)?, "integer", "{table}");
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn values_and_locks_that_laravel_wrote_are_read_and_respected() -> laravel::Result<()> {
+    let directory = TempDir::new("cache-sqlite-laravel-written");
+    let app = application_with(
+        sqlite(&directory),
+        DatabaseStore::new().without_pruning(),
+        Layout::Laravel,
+    )
+    .await?;
+    app.travel_to("2026-10-12T12:00:00Z".parse::<laravel::time::Timestamp>()?);
+
+    let connection = db_connection(&app).await?;
+    connection
+        .query("INSERT INTO laravel_cache (\"key\", \"value\", expiration) VALUES ('laravel_cache_user', '7', ?)")
+        .bind(1791806460_i64)
+        .update()
+        .await?;
+    connection
+        .query("INSERT INTO laravel_cache_locks (\"key\", owner, expiration) VALUES ('laravel_cache_job', 'php', ?)")
+        .bind(1791806460_i64)
+        .update()
+        .await?;
+
+    let cache = store(&app, "database").await?;
+    let (user, touched, acquired) = app
+        .scope(async || {
+            Ok::<_, laravel::Error>((
+                cache.get::<i64>("user").await?,
+                cache.touch("user", HOUR).await?,
+                cache.lock("job", MINUTE).acquire().await?,
+            ))
+        })
+        .await?;
+
+    assert_eq!(user, Some(7));
+    assert!(touched, "a value Laravel wrote a minute's lifetime for hasn't expired");
+    assert!(!acquired, "a lock Laravel holds for another minute isn't taken");
+    Ok(())
 }
 
 #[tokio::test]
@@ -458,9 +574,18 @@ async fn missing_tables_and_invalid_table_names_are_errors() -> laravel::Result<
 #[ignore = "requires LARAVEL_TEST_POSTGRES_URL pointing to a disposable database"]
 async fn postgres_stores_values_in_their_tables() -> laravel::Result<()> {
     let url = std::env::var("LARAVEL_TEST_POSTGRES_URL")?;
+    let app = application_with(
+        ConnectionConfig::new(url.clone()),
+        DatabaseStore::new().without_pruning(),
+        Layout::Laravel,
+    )
+    .await?;
+    app.scope(async || store_contract(&app, Layout::Laravel).await).await?;
+
     let app = application(ConnectionConfig::new(url), DatabaseStore::new().without_pruning()).await?;
 
-    app.scope(async || store_contract(&app).await).await?;
+    app.scope(async || store_contract(&app, Layout::Framework).await)
+        .await?;
     app.scope(crate::cache::concurrency_contract).await?;
     recreate_tables(&db_connection(&app).await?, &["laravel_cache_locks"]).await?;
     app.scope(async || transaction_lock_contract(&app).await).await?;
@@ -472,9 +597,18 @@ async fn postgres_stores_values_in_their_tables() -> laravel::Result<()> {
 #[ignore = "requires LARAVEL_TEST_MYSQL_URL pointing to a disposable database"]
 async fn mysql_stores_values_in_their_tables() -> laravel::Result<()> {
     let url = std::env::var("LARAVEL_TEST_MYSQL_URL")?;
+    let app = application_with(
+        ConnectionConfig::new(url.clone()),
+        DatabaseStore::new().without_pruning(),
+        Layout::Laravel,
+    )
+    .await?;
+    app.scope(async || store_contract(&app, Layout::Laravel).await).await?;
+
     let app = application(ConnectionConfig::new(url), DatabaseStore::new().without_pruning()).await?;
 
-    app.scope(async || store_contract(&app).await).await?;
+    app.scope(async || store_contract(&app, Layout::Framework).await)
+        .await?;
     app.scope(crate::cache::concurrency_contract).await?;
     recreate_tables(&db_connection(&app).await?, &["laravel_cache_locks"]).await?;
     app.scope(async || transaction_lock_contract(&app).await).await?;
@@ -544,7 +678,7 @@ async fn servers_sharing_the_tables_prune_once_per_interval() -> laravel::Result
         .await?;
     tokio::time::sleep(Duration::from_millis(50)).await;
     assert_eq!(
-        count_expired(&first, "laravel_cache").await?,
+        count_expired(&first, "laravel_cache", Layout::Framework).await?,
         1,
         "the expired value is still there"
     );
@@ -554,7 +688,7 @@ async fn servers_sharing_the_tables_prune_once_per_interval() -> laravel::Result
         .scope(async || laravel::cache::put("latest", 1, HOUR).await)
         .await?;
     assert!(
-        eventually(async || Ok(count_expired(&first, "laravel_cache").await? == 0)).await?,
+        eventually(async || Ok(count_expired(&first, "laravel_cache", Layout::Framework).await? == 0)).await?,
         "the expired value is pruned"
     );
     assert_eq!(count_rows(&first, "laravel_cache").await?, 3);
@@ -573,7 +707,7 @@ async fn stores_without_pruning_leave_expired_rows() -> laravel::Result<()> {
     app.scope(async || laravel::cache::put("new", 1, HOUR).await).await?;
     tokio::time::sleep(Duration::from_millis(50)).await;
 
-    assert_eq!(count_expired(&app, "laravel_cache").await?, 1);
+    assert_eq!(count_expired(&app, "laravel_cache", Layout::Framework).await?, 1);
     assert_eq!(count_rows(&app, "laravel_cache_locks").await?, 0);
     Ok(())
 }
@@ -597,9 +731,9 @@ async fn background_pruning_clears_a_backlog_in_one_pass() -> laravel::Result<()
     app.scope(async || laravel::cache::put("new", 1, HOUR).await).await?;
 
     assert!(
-        eventually(async || Ok(count_expired(&app, "laravel_cache").await? == 0)).await?,
+        eventually(async || Ok(count_expired(&app, "laravel_cache", Layout::Framework).await? == 0)).await?,
         "{} expired values are left after one prune",
-        count_expired(&app, "laravel_cache").await?
+        count_expired(&app, "laravel_cache", Layout::Framework).await?
     );
     Ok(())
 }

@@ -70,20 +70,59 @@ struct Gate {
     release: Notify,
 }
 
-fn create_table(connection: &AnyConnection) -> String {
-    let (payload, time) = match connection.driver() {
-        db::Driver::MySql | db::Driver::MariaDb => ("MEDIUMTEXT", "DATETIME(6)"),
-        _ => ("TEXT", "TIMESTAMP(6)"),
-    };
+/// Which migration created the sessions table.
+#[derive(Clone, Copy)]
+enum Layout {
+    /// The framework's migration, whose `last_activity` is a timestamp.
+    Framework,
+    /// Laravel's `sessions` migration, whose `last_activity` is an integer of Unix seconds.
+    Laravel,
+}
 
-    format!(
-        "CREATE TABLE {TABLE} (id VARCHAR(255) NOT NULL PRIMARY KEY, user_id BIGINT NULL, \
-         ip_address VARCHAR(45) NULL, user_agent TEXT NULL, payload {payload} NOT NULL, \
-         last_activity {time} NOT NULL)"
-    )
+fn create_table(connection: &AnyConnection, layout: Layout) -> String {
+    let driver = connection.driver();
+    match layout {
+        Layout::Framework => {
+            let (payload, time) = match driver {
+                db::Driver::MySql | db::Driver::MariaDb => ("MEDIUMTEXT", "DATETIME(6)"),
+                _ => ("TEXT", "TIMESTAMP(6)"),
+            };
+
+            format!(
+                "CREATE TABLE {TABLE} (id VARCHAR(255) NOT NULL PRIMARY KEY, user_id BIGINT NULL, \
+                 ip_address VARCHAR(45) NULL, user_agent TEXT NULL, payload {payload} NOT NULL, \
+                 last_activity {time} NOT NULL)"
+            )
+        }
+        Layout::Laravel => match driver {
+            db::Driver::MySql | db::Driver::MariaDb => format!(
+                "create table `{TABLE}` (`id` varchar(255) not null, `user_id` bigint unsigned null, \
+                 `ip_address` varchar(45) null, `user_agent` text null, `payload` longtext not null, \
+                 `last_activity` int not null, primary key (`id`), index (`user_id`), index (`last_activity`)) \
+                 default character set utf8mb4 collate 'utf8mb4_unicode_ci'"
+            ),
+            db::Driver::Postgres => format!(
+                "create table \"{TABLE}\" (\"id\" varchar(255) not null, \"user_id\" bigint null, \
+                 \"ip_address\" varchar(45) null, \"user_agent\" text null, \"payload\" text not null, \
+                 \"last_activity\" integer not null, primary key (\"id\"))"
+            ),
+            _ => format!(
+                "create table \"{TABLE}\" (\"id\" varchar not null, \"user_id\" integer, \"ip_address\" varchar, \
+                 \"user_agent\" text, \"payload\" text not null, \"last_activity\" integer not null, primary key (\"id\"))"
+            ),
+        },
+    }
 }
 
 async fn application(connection: ConnectionConfig, lottery: Lottery) -> laravel::Result<Application> {
+    application_with(connection, lottery, Layout::Framework).await
+}
+
+async fn application_with(
+    connection: ConnectionConfig,
+    lottery: Lottery,
+    layout: Layout,
+) -> laravel::Result<Application> {
     let app = Application::configure()
         .replace_env(Env::default())
         .with_config(move |config, _| {
@@ -181,7 +220,7 @@ async fn application(connection: ConnectionConfig, lottery: Lottery) -> laravel:
         .statement()
         .await?;
     connection
-        .query(db::sqlx::AssertSqlSafe(create_table(&connection)))
+        .query(db::sqlx::AssertSqlSafe(create_table(&connection, layout)))
         .statement()
         .await?;
 
@@ -202,18 +241,14 @@ fn sqlite(directory: &TempDir) -> ConnectionConfig {
 const NEVER: Lottery = Lottery { wins: 0, out_of: 1 };
 const ALWAYS: Lottery = Lottery { wins: 1, out_of: 1 };
 
-async fn rows(app: &Application) -> laravel::Result<Vec<(String, laravel::time::Timestamp)>> {
+async fn ids(app: &Application) -> laravel::Result<Vec<String>> {
     let rows = sessions(app)
         .await?
-        .query(db::sqlx::AssertSqlSafe(format!(
-            "SELECT id, last_activity FROM {TABLE} ORDER BY id"
-        )))
+        .query(db::sqlx::AssertSqlSafe(format!("SELECT id FROM {TABLE} ORDER BY id")))
         .select()
         .await?;
 
-    rows.iter()
-        .map(|row| Ok((row.try_get(0_usize)?, row.try_get(1_usize)?)))
-        .collect()
+    rows.iter().map(|row| row.try_get(0_usize)).collect()
 }
 
 async fn identity(app: &Application, id: &str) -> laravel::Result<(Option<i64>, Option<String>, Option<String>)> {
@@ -279,12 +314,12 @@ async fn identity_contract(app: &Application) -> laravel::Result<()> {
     let guest = app.post("/remember").json(json!({ "name": "Abigail" })).await.text();
     let changed = app.post("/auth/password").with_cookies_from(&login).await;
     let changed_id = changed.text();
-    let ids: Vec<String> = rows(app).await?.into_iter().map(|(id, _)| id).collect();
+    let stored = ids(app).await?;
     assert!(
-        !ids.contains(&other_device),
+        !stored.contains(&other_device),
         "changing the password destroys the user's other sessions"
     );
-    assert!(ids.contains(&guest), "other users' sessions are kept");
+    assert!(stored.contains(&guest), "other users' sessions are kept");
     assert_eq!(
         identity(app, &changed_id).await?.0,
         Some(7),
@@ -296,13 +331,13 @@ async fn identity_contract(app: &Application) -> laravel::Result<()> {
 
     let other_device = app.post("/auth/login").await.text();
     let reset_id = app.post("/auth/reset").await.text();
-    let ids: Vec<String> = rows(app).await?.into_iter().map(|(id, _)| id).collect();
+    let stored = ids(app).await?;
     assert!(
-        !ids.contains(&other_device),
+        !stored.contains(&other_device),
         "resetting the password from a guest's session destroys the user's sessions"
     );
-    assert!(ids.contains(&reset_id), "the guest's session is kept");
-    assert!(ids.contains(&guest_id), "other guests' sessions are kept");
+    assert!(stored.contains(&reset_id), "the guest's session is kept");
+    assert!(stored.contains(&guest_id), "other guests' sessions are kept");
     Ok(())
 }
 
@@ -323,7 +358,7 @@ async fn session_contract(app: &Application) -> laravel::Result<()> {
         .json(json!({ "name": "Abigail" }))
         .await;
     assert_eq!(second.text(), id, "the session keeps its ID");
-    assert_eq!(rows(app).await?.len(), 1, "a session is updated in place");
+    assert_eq!(ids(app).await?.len(), 1, "a session is updated in place");
 
     app.travel(Duration::from_secs(120 * 60));
     app.get("/show")
@@ -349,7 +384,7 @@ async fn session_contract(app: &Application) -> laravel::Result<()> {
     let login_id = login.text();
     assert_ne!(login_id, id);
     assert_eq!(
-        rows(app).await?.into_iter().map(|(id, _)| id).collect::<Vec<_>>(),
+        ids(app).await?,
         std::slice::from_ref(&login_id),
         "regenerating destroys the old ID's session"
     );
@@ -367,7 +402,7 @@ async fn session_contract(app: &Application) -> laravel::Result<()> {
     });
     assert_ne!(new_id, login_id);
     assert_eq!(
-        rows(app).await?.into_iter().map(|(id, _)| id).collect::<Vec<_>>(),
+        ids(app).await?,
         [new_id],
         "a request in flight during logout doesn't store the invalidated session again"
     );
@@ -389,6 +424,68 @@ async fn sqlite_keeps_sessions_in_the_table() -> laravel::Result<()> {
     let app = application(sqlite(&directory), NEVER).await?;
 
     session_contract(&app).await
+}
+
+#[tokio::test]
+async fn sqlite_keeps_sessions_in_laravels_table() -> laravel::Result<()> {
+    let directory = TempDir::new("session-sqlite-laravel");
+    let app = application_with(sqlite(&directory), NEVER, Layout::Laravel).await?;
+
+    session_contract(&app).await
+}
+
+#[tokio::test]
+async fn laravels_table_holds_the_last_activity_in_unix_seconds() -> laravel::Result<()> {
+    let directory = TempDir::new("session-sqlite-laravel-rows");
+    let app = application_with(sqlite(&directory), NEVER, Layout::Laravel).await?;
+    app.travel_to("2026-10-12T12:00:00.75Z".parse::<laravel::time::Timestamp>()?);
+
+    app.post("/remember").json(json!({ "name": "Taylor" })).await;
+
+    let row = sessions(&app)
+        .await?
+        .query(db::sqlx::AssertSqlSafe(format!(
+            "SELECT last_activity, typeof(last_activity) FROM {TABLE}"
+        )))
+        .select_one()
+        .await?
+        .expect("the session is stored");
+    assert_eq!(row.try_get::<i64>(0_usize)?, 1791806400);
+    assert_eq!(row.try_get::<String>(1_usize)?, "integer");
+    Ok(())
+}
+
+#[tokio::test]
+async fn sessions_that_laravel_touched_are_read_and_kept() -> laravel::Result<()> {
+    let directory = TempDir::new("session-sqlite-laravel-touched");
+    let app = application_with(sqlite(&directory), ALWAYS, Layout::Laravel).await?;
+    app.travel_to("2026-10-12T12:00:00Z".parse::<laravel::time::Timestamp>()?);
+    let first = app.post("/remember").json(json!({ "name": "Taylor" })).await;
+    let id = first.text();
+
+    let connection = sessions(&app).await?;
+    connection
+        .query(db::sqlx::AssertSqlSafe(format!("UPDATE {TABLE} SET last_activity = ?")))
+        .bind(1791806400_i64)
+        .update()
+        .await?;
+    connection
+        .query(db::sqlx::AssertSqlSafe(format!(
+            "INSERT INTO {TABLE} (id, payload, last_activity) VALUES ('from-laravel', '{{}}', ?)"
+        )))
+        .bind(1791806340_i64)
+        .update()
+        .await?;
+
+    app.get("/show")
+        .with_cookies_from(&first)
+        .await
+        .assert_json(json!({ "id": id, "name": "Taylor" }));
+    assert!(
+        ids(&app).await?.contains(&"from-laravel".to_owned()),
+        "garbage collection keeps a session Laravel touched a minute ago"
+    );
+    Ok(())
 }
 
 #[rstest::rstest]
@@ -441,7 +538,7 @@ async fn recent_writes_send_only_the_same_sessions_reads_to_the_writer(
     for (connection, title) in [(writer, "Writer title"), (ConnectionConfig::new(replica), "Old title")] {
         let connection = database.connect(connection)?;
         connection
-            .query(db::sqlx::AssertSqlSafe(create_table(&connection)))
+            .query(db::sqlx::AssertSqlSafe(create_table(&connection, Layout::Framework)))
             .statement()
             .await?;
         connection
@@ -518,10 +615,13 @@ async fn rows_hold_the_session_json_and_its_last_activity() -> laravel::Result<(
     Ok(())
 }
 
+#[rstest::rstest]
+#[case(Layout::Framework)]
+#[case(Layout::Laravel)]
 #[tokio::test]
-async fn garbage_collection_deletes_only_expired_sessions() -> laravel::Result<()> {
+async fn garbage_collection_deletes_only_expired_sessions(#[case] layout: Layout) -> laravel::Result<()> {
     let directory = TempDir::new("session-sqlite-gc");
-    let app = application(sqlite(&directory), ALWAYS).await?;
+    let app = application_with(sqlite(&directory), ALWAYS, layout).await?;
     app.freeze_time();
 
     app.post("/remember").json(json!({ "name": "Expired" })).await;
@@ -533,10 +633,7 @@ async fn garbage_collection_deletes_only_expired_sessions() -> laravel::Result<(
 
     let mut expected = vec![kept, new];
     expected.sort();
-    assert_eq!(
-        rows(&app).await?.into_iter().map(|(id, _)| id).collect::<Vec<_>>(),
-        expected
-    );
+    assert_eq!(ids(&app).await?, expected);
     Ok(())
 }
 
@@ -551,10 +648,7 @@ async fn garbage_collection_follows_the_applications_lottery() -> laravel::Resul
     app.travel(Duration::from_secs(3 * 60 * 60));
     let new = app.post("/remember").json(json!({ "name": "New" })).await.text();
 
-    assert_eq!(
-        rows(&app).await?.into_iter().map(|(id, _)| id).collect::<Vec<_>>(),
-        [new]
-    );
+    assert_eq!(ids(&app).await?, [new]);
     Ok(())
 }
 
@@ -593,7 +687,7 @@ async fn invalid_table_names_stop_startup_and_missing_tables_fail_requests() -> 
 #[ignore = "requires LARAVEL_TEST_POSTGRES_URL pointing to a disposable database"]
 async fn postgres_keeps_sessions_in_the_table() -> laravel::Result<()> {
     let url = std::env::var("LARAVEL_TEST_POSTGRES_URL")?;
-    let app = application(ConnectionConfig::new(url), NEVER).await?;
+    let app = application(ConnectionConfig::new(url.clone()), NEVER).await?;
     session_contract(&app).await?;
 
     // A guest's user_id is a literal NULL, so it fits a UUID column too...
@@ -622,7 +716,8 @@ async fn postgres_keeps_sessions_in_the_table() -> laravel::Result<()> {
         .expect("the session is stored");
     assert!(row.try_get::<bool>(0_usize)?, "a guest's user_id is NULL");
 
-    Ok(())
+    let app = application_with(ConnectionConfig::new(url), NEVER, Layout::Laravel).await?;
+    session_contract(&app).await
 }
 
 #[cfg(feature = "database-mysql")]
@@ -630,7 +725,10 @@ async fn postgres_keeps_sessions_in_the_table() -> laravel::Result<()> {
 #[ignore = "requires LARAVEL_TEST_MYSQL_URL pointing to a disposable database"]
 async fn mysql_keeps_sessions_in_the_table() -> laravel::Result<()> {
     let url = std::env::var("LARAVEL_TEST_MYSQL_URL")?;
-    let app = application(ConnectionConfig::new(url), NEVER).await?;
+    for layout in [Layout::Framework, Layout::Laravel] {
+        let app = application_with(ConnectionConfig::new(url.clone()), NEVER, layout).await?;
+        session_contract(&app).await?;
+    }
 
-    session_contract(&app).await
+    Ok(())
 }

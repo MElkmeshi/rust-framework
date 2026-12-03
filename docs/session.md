@@ -85,6 +85,8 @@ pub async fn migrate(tx: &mut AnyTransaction<'_>) -> laravel::Result<()> {
 
 Each row records the signed-in user's ID, IP address, and user agent from the session's most recent request, which makes it possible to display a list of active devices to your users.
 
+The driver also works with the `sessions` table that PHP Laravel's migration creates, so an application sharing a database with a PHP Laravel application doesn't need a table of its own. That table stores `last_activity` as an integer of Unix seconds instead of a timestamp. The driver reads the column's type the first time it uses the table and writes whichever the column holds.
+
 By default, the `database` driver uses your default [database connection](database.md#configuration) and a table named `sessions`. To use a different connection or table name, set `SESSION_CONNECTION` or `SESSION_TABLE`.
 
 You don't need to schedule a cleanup job, because Laravel automatically deletes expired rows on 2 out of every 100 requests using a [lottery](lottery.md). To customize these cleanup odds, set the `lottery` field in `src/config/session.rs`:

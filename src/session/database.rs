@@ -2,12 +2,13 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use jiff::Timestamp;
+use tokio::sync::OnceCell;
 
 use super::{Identity, SessionStore, Write};
 use crate::config::session::{Driver, Session as SessionConfig};
 use crate::container::Registrar;
 use crate::db::identifier::is_identifier_path;
-use crate::db::{self, Builder, DatabaseManager, Value, col, values};
+use crate::db::{self, AnyConnection, Builder, DatabaseManager, TimeColumn, Value, col, values};
 use crate::error::Result;
 use crate::foundation::ServiceProvider;
 
@@ -15,6 +16,7 @@ struct DatabaseStore {
     database: Arc<DatabaseManager>,
     connection: Option<String>,
     table: String,
+    last_activity: OnceCell<TimeColumn>,
 }
 
 /// Adds the `database` session driver, the way a package adds a driver of its own.
@@ -29,6 +31,7 @@ impl ServiceProvider for DatabaseSessionServiceProvider {
                 database: app.resolve::<DatabaseManager>().await?,
                 connection: config.connection.clone(),
                 table: config.table.clone(),
+                last_activity: OnceCell::new(),
             })
         });
     }
@@ -47,22 +50,36 @@ pub(crate) fn validate(config: &SessionConfig) -> Result<()> {
 }
 
 impl DatabaseStore {
-    fn sessions(&self) -> Result<Builder> {
-        let connection = match &self.connection {
-            Some(name) => self.database.connection(name)?,
-            None => self.database.default_connection()?,
-        };
+    fn connection(&self) -> Result<AnyConnection> {
+        match &self.connection {
+            Some(name) => self.database.connection(name),
+            None => self.database.default_connection(),
+        }
+    }
 
-        Ok(connection.table(self.table.as_str()))
+    fn sessions(&self) -> Result<Builder> {
+        Ok(self.connection()?.table(self.table.as_str()))
+    }
+
+    /// How the table stores `last_activity`: a timestamp in the framework's migration, and Unix
+    /// seconds in Laravel's. The store reads the column's type once.
+    async fn last_activity(&self) -> Result<TimeColumn> {
+        let column = self
+            .last_activity
+            .get_or_try_init(|| async { TimeColumn::detect(&self.connection()?, &self.table, "last_activity").await })
+            .await?;
+
+        Ok(*column)
     }
 }
 
 impl SessionStore for DatabaseStore {
     async fn read(&self, id: &str, lifetime: Duration) -> Result<Option<String>> {
+        let last_activity = self.last_activity().await?;
         // A replica may not have the previous request's write yet...
         self.sessions()?
             .select(["payload"])
-            .filter(col("id").eq(id) & col("last_activity").ge(idle_since(lifetime)))
+            .filter(col("id").eq(id) & col("last_activity").ge(last_activity.value(idle_since(lifetime))))
             .use_write_connection()
             .into_query()
             .retry_on_lost_connection()
@@ -79,6 +96,7 @@ impl SessionStore for DatabaseStore {
         write: Write,
     ) -> Result<()> {
         let sessions = self.sessions()?;
+        let last_activity = self.last_activity().await?;
         // A guest's ID is a literal NULL, which fits whatever type the column has. A bound NULL needs a type, and
         // PostgreSQL rejects one that doesn't match the column...
         let row = values! {
@@ -86,7 +104,7 @@ impl SessionStore for DatabaseStore {
             ip_address: identity.ip_address().map(|ip| ip.to_string()),
             user_agent: identity.user_agent(),
             payload: payload,
-            last_activity: crate::clock::system_timestamp(),
+            last_activity: last_activity.value(crate::clock::system_timestamp()),
         };
 
         // Only update a session that was read, so a request in flight during a logout can't store it again...
@@ -117,8 +135,9 @@ impl SessionStore for DatabaseStore {
     }
 
     async fn collect_garbage(&self, lifetime: Duration) -> Result<()> {
+        let last_activity = self.last_activity().await?;
         self.sessions()?
-            .filter(col("last_activity").lt(idle_since(lifetime)))
+            .filter(col("last_activity").lt(last_activity.value(idle_since(lifetime))))
             .delete()
             .await?;
 

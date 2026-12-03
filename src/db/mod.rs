@@ -37,6 +37,7 @@
 mod commands;
 mod provider;
 mod seed;
+mod time_column;
 
 pub(crate) use laravel_database::db::*;
 #[doc(hidden)]
@@ -126,3 +127,4 @@ pub use laravel_rust_database_macros::schema;
 pub(crate) use self::commands::register as register_commands;
 pub(crate) use self::provider::DatabaseServiceProvider;
 pub(crate) use self::seed::register as register_seed_command;
+pub(crate) use self::time_column::TimeColumn;

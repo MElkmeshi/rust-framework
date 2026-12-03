@@ -109,6 +109,8 @@ pub async fn migrate(tx: &mut AnyTransaction<'_>) -> laravel::Result<()> {
 }
 ```
 
+The store also works with the `cache` and `cache_locks` tables that PHP Laravel's migration creates, so an application sharing a database with a PHP Laravel application doesn't need tables of its own. Those tables store `expiration` as an integer of Unix seconds instead of a timestamp. The store reads each column's type the first time it uses the table, writes whichever the column holds, and rounds expirations up to whole seconds in an integer column.
+
 Laravel automatically prunes expired rows roughly once an hour, so no scheduled task is required. To prune expired entries immediately, run `cache:prune` (passing an optional store name to target a specific store):
 
 ```shell
