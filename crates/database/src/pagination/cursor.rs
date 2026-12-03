@@ -9,7 +9,7 @@ use base64::engine::general_purpose::{GeneralPurpose, GeneralPurposeConfig};
 use serde::{Serialize, Serializer};
 use serde_json::{Map, Value as Json};
 
-use super::{Paginate, Urls, pending};
+use super::{Paginate, Resource, ResourceCollection, ResourceLinks, Urls, pending};
 use crate::db::Value;
 
 /// URL-safe base64 that writes no padding and reads a cursor with or without it.
@@ -144,6 +144,12 @@ impl<T> CursorPaginator<T> {
         self.urls.path = path.into();
         self
     }
+
+    /// Serialize as a Laravel resource collection of this paginator does, with the page URLs under
+    /// `links` and the cursors under `meta`, as [`ResourceCollection`] describes.
+    pub fn into_resource_collection(self) -> ResourceCollection<Self> {
+        ResourceCollection { paginator: self }
+    }
 }
 
 impl<T: Serialize> Serialize for CursorPaginator<T> {
@@ -167,6 +173,36 @@ impl<T: Serialize> Serialize for CursorPaginator<T> {
             next_page_url: self.next_page_url(),
             prev_cursor: self.previous_cursor(),
             prev_page_url: self.previous_page_url(),
+        }
+        .serialize(serializer)
+    }
+}
+
+impl<T: Serialize> Serialize for ResourceCollection<CursorPaginator<T>> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        #[derive(Serialize)]
+        struct Meta<'a> {
+            path: &'a str,
+            per_page: u64,
+            next_cursor: Option<String>,
+            prev_cursor: Option<String>,
+        }
+
+        let page = &self.paginator;
+        Resource {
+            data: &page.items,
+            links: ResourceLinks {
+                first: None,
+                last: None,
+                prev: page.previous_page_url(),
+                next: page.next_page_url(),
+            },
+            meta: Meta {
+                path: &page.urls.path,
+                per_page: page.per_page,
+                next_cursor: page.next_cursor(),
+                prev_cursor: page.previous_cursor(),
+            },
         }
         .serialize(serializer)
     }

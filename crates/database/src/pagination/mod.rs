@@ -60,6 +60,60 @@ pub struct SimplePaginator<T> {
     pages: Pages,
 }
 
+/// A paginator that serializes the way a Laravel resource collection of a paginator does: the
+/// page's items under `data`, the URLs of the first, last, previous, and next pages under `links`,
+/// and the rest of the paginator's details under `meta`. A paginator's `into_resource_collection`
+/// returns one.
+///
+/// A [`Paginator`]'s `meta` holds `current_page`, `from`, `last_page`, `links`, `path`,
+/// `per_page`, `to`, and `total`. A [`SimplePaginator`]'s holds `current_page`,
+/// `current_page_url`, `from`, `path`, `per_page`, and `to`, and its `last` link is `null`. A
+/// `CursorPaginator`'s holds `path`, `per_page`, `next_cursor`, and `prev_cursor`, and its `first`
+/// and `last` links are `null`.
+///
+/// ```
+/// use laravel::pagination::Paginator;
+///
+/// let page = Paginator::new(vec!["Taylor"], 30, 15, 1).into_resource_collection();
+/// let page = serde_json::to_value(page).unwrap();
+///
+/// assert_eq!(page["links"]["next"], "/?page=2");
+/// assert_eq!(page["meta"]["total"], 30);
+/// ```
+#[derive(Clone, Debug)]
+pub struct ResourceCollection<P> {
+    paginator: P,
+}
+
+impl<P> ResourceCollection<P> {
+    /// Return the paginator.
+    pub const fn paginator(&self) -> &P {
+        &self.paginator
+    }
+
+    /// Return the paginator by value.
+    pub fn into_paginator(self) -> P {
+        self.paginator
+    }
+}
+
+/// The `links` of a resource collection.
+#[derive(Serialize)]
+struct ResourceLinks {
+    first: Option<String>,
+    last: Option<String>,
+    prev: Option<String>,
+    next: Option<String>,
+}
+
+/// A resource collection, with the paginator's details in `meta`.
+#[derive(Serialize)]
+struct Resource<'a, T, M> {
+    data: &'a [T],
+    links: ResourceLinks,
+    meta: M,
+}
+
 /// Databases take offsets and limits as signed 64-bit integers.
 #[cfg(feature = "database")]
 const MAX_ROWS: u64 = i64::MAX as u64;
@@ -352,6 +406,12 @@ impl<T> Paginator<T> {
         self
     }
 
+    /// Serialize as a Laravel resource collection of this paginator does, with the page URLs under
+    /// `links` and the page details under `meta`, as [`ResourceCollection`] describes.
+    pub fn into_resource_collection(self) -> ResourceCollection<Self> {
+        ResourceCollection { paginator: self }
+    }
+
     /// The page links to render: the previous page, the pages around the current page with the
     /// first and last two pages, and the next page. `...` stands for the pages left out.
     fn links(&self) -> Vec<Link> {
@@ -496,6 +556,12 @@ impl<T> SimplePaginator<T> {
         self.pages.urls.path = path.into();
         self
     }
+
+    /// Serialize as a Laravel resource collection of this paginator does, with the page URLs under
+    /// `links` and the page details under `meta`, as [`ResourceCollection`] describes.
+    pub fn into_resource_collection(self) -> ResourceCollection<Self> {
+        ResourceCollection { paginator: self }
+    }
 }
 
 /// An entry of a paginator's `links`.
@@ -616,6 +682,80 @@ impl<T: Serialize> Serialize for SimplePaginator<T> {
             per_page: self.per_page(),
             prev_page_url: self.previous_page_url(),
             to,
+        }
+        .serialize(serializer)
+    }
+}
+
+impl<T: Serialize> Serialize for ResourceCollection<Paginator<T>> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        #[derive(Serialize)]
+        struct Meta<'a> {
+            current_page: u64,
+            from: Option<u64>,
+            last_page: u64,
+            links: Vec<Link>,
+            path: &'a str,
+            per_page: u64,
+            to: Option<u64>,
+            total: u64,
+        }
+
+        let page = &self.paginator;
+        let (from, to) = page.pages.range(page.items.len());
+        Resource {
+            data: &page.items,
+            links: ResourceLinks {
+                first: Some(page.url(1)),
+                last: Some(page.url(page.last_page())),
+                prev: page.previous_page_url(),
+                next: page.next_page_url(),
+            },
+            meta: Meta {
+                current_page: page.current_page(),
+                from,
+                last_page: page.last_page(),
+                links: page.links(),
+                path: &page.pages.urls.path,
+                per_page: page.per_page(),
+                to,
+                total: page.total,
+            },
+        }
+        .serialize(serializer)
+    }
+}
+
+impl<T: Serialize> Serialize for ResourceCollection<SimplePaginator<T>> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        #[derive(Serialize)]
+        struct Meta<'a> {
+            current_page: u64,
+            current_page_url: String,
+            from: Option<u64>,
+            path: &'a str,
+            per_page: u64,
+            to: Option<u64>,
+        }
+
+        let page = &self.paginator;
+        let (from, to) = page.pages.range(page.items.len());
+        Resource {
+            data: &page.items,
+            links: ResourceLinks {
+                first: Some(page.url(1)),
+                last: None,
+                prev: page.previous_page_url(),
+                next: page.next_page_url(),
+            },
+            meta: Meta {
+                current_page: page.current_page(),
+                current_page_url: page.url(page.current_page()),
+                from,
+                path: &page.pages.urls.path,
+                per_page: page.per_page(),
+                to,
+            },
         }
         .serialize(serializer)
     }

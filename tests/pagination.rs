@@ -141,6 +141,33 @@ fn app() -> Application {
                     let books = Book::query().order_by(Book::id).simple_paginate(3).await?;
                     Ok::<_, laravel::Error>(Json(books))
                 });
+                route.get("/books/resource", async || {
+                    let books = db::table("books")
+                        .select(["title"])
+                        .order_by("id")
+                        .paginate::<Row>(3)
+                        .await?
+                        .into_resource_collection();
+                    Ok::<_, laravel::Error>(Json(books))
+                });
+                route.get("/books/simple/resource", async || {
+                    let books = db::table("books")
+                        .select(["title"])
+                        .order_by("id")
+                        .simple_paginate::<Row>(3)
+                        .await?
+                        .into_resource_collection();
+                    Ok::<_, laravel::Error>(Json(books))
+                });
+                route.get("/books/cursor/resource", async || {
+                    let books = Book::query()
+                        .order_by(Book::id.desc())
+                        .cursor_paginate(3)
+                        .await?
+                        .map(|book| Row { title: book.title })
+                        .into_resource_collection();
+                    Ok::<_, laravel::Error>(Json(books))
+                });
                 route.get("/books/every", async || {
                     let books = db::table("books")
                         .select(["title"])
@@ -426,6 +453,115 @@ async fn a_simple_page_knows_whether_another_page_follows_without_counting() {
     );
     assert_eq!(titles(&last), ["D", "E", "F"]);
     assert_eq!(last["next_page_url"], Value::Null);
+}
+
+#[tokio::test]
+async fn a_resource_collection_moves_the_page_details_under_links_and_meta_as_laravel_does() {
+    let app = app();
+    seed(&app).await;
+
+    let page = app.get("/books/resource?page=2&sort=title").await.assert_ok().json();
+
+    assert_eq!(
+        page,
+        json!({
+            "data": [{ "title": "D" }, { "title": "E" }, { "title": "F" }],
+            "links": {
+                "first": "http://localhost/books/resource?page=1",
+                "last": "http://localhost/books/resource?page=3",
+                "prev": "http://localhost/books/resource?page=1",
+                "next": "http://localhost/books/resource?page=3",
+            },
+            "meta": {
+                "current_page": 2,
+                "from": 4,
+                "last_page": 3,
+                "links": [
+                    { "url": "http://localhost/books/resource?page=1", "label": "&laquo; Previous", "page": 1, "active": false },
+                    { "url": "http://localhost/books/resource?page=1", "label": "1", "page": 1, "active": false },
+                    { "url": "http://localhost/books/resource?page=2", "label": "2", "page": 2, "active": true },
+                    { "url": "http://localhost/books/resource?page=3", "label": "3", "page": 3, "active": false },
+                    { "url": "http://localhost/books/resource?page=3", "label": "Next &raquo;", "page": 3, "active": false },
+                ],
+                "path": "http://localhost/books/resource",
+                "per_page": 3,
+                "to": 6,
+                "total": 7,
+            },
+        })
+    );
+    let keys = |value: &Value| value.as_object().unwrap().keys().cloned().collect::<Vec<_>>();
+    assert_eq!(keys(&page), ["data", "links", "meta"]);
+    assert_eq!(
+        keys(&page["meta"]),
+        [
+            "current_page",
+            "from",
+            "last_page",
+            "links",
+            "path",
+            "per_page",
+            "to",
+            "total"
+        ]
+    );
+}
+
+#[tokio::test]
+async fn a_simple_resource_collection_has_no_last_page_link() {
+    let app = app();
+    seed(&app).await;
+
+    let page = app.get("/books/simple/resource").await.assert_ok().json();
+
+    assert_eq!(
+        page,
+        json!({
+            "data": [{ "title": "A" }, { "title": "B" }, { "title": "C" }],
+            "links": {
+                "first": "http://localhost/books/simple/resource?page=1",
+                "last": null,
+                "prev": null,
+                "next": "http://localhost/books/simple/resource?page=2",
+            },
+            "meta": {
+                "current_page": 1,
+                "current_page_url": "http://localhost/books/simple/resource?page=1",
+                "from": 1,
+                "path": "http://localhost/books/simple/resource",
+                "per_page": 3,
+                "to": 3,
+            },
+        })
+    );
+}
+
+#[tokio::test]
+async fn a_cursor_resource_collection_keeps_its_cursors_in_meta() {
+    let app = app();
+    seed(&app).await;
+
+    let page = app.get("/books/cursor/resource").await.assert_ok().json();
+    let next_cursor = page["meta"]["next_cursor"].as_str().unwrap().to_owned();
+
+    assert_eq!(
+        page,
+        json!({
+            "data": [{ "title": "G" }, { "title": "F" }, { "title": "E" }],
+            "links": {
+                "first": null,
+                "last": null,
+                "prev": null,
+                "next": format!("http://localhost/books/cursor/resource?cursor={next_cursor}"),
+            },
+            "meta": {
+                "path": "http://localhost/books/cursor/resource",
+                "per_page": 3,
+                "next_cursor": next_cursor,
+                "prev_cursor": null,
+            },
+        })
+    );
 }
 
 #[test]

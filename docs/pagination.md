@@ -12,6 +12,7 @@
     - [Manually creating a paginator](#manually-creating-a-paginator)
 - [Displaying pagination results](#displaying-pagination-results)
     - [Converting results to JSON](#converting-results-to-json)
+    - [Resource collections](#resource-collections)
     - [Rendering links in views](#rendering-links-in-views)
     - [Rendering links with Inertia](#rendering-links-with-inertia)
     - [Infinite scroll](#infinite-scroll)
@@ -366,6 +367,54 @@ For example, on page 10 of 20 with `on_each_side(1)`, the `links` array produces
 ```
 
 `SimplePaginator` omits `last_page`, `last_page_url`, `links`, and `total` from its JSON output. `CursorPaginator` serializes `data`, `path`, `per_page`, `next_cursor`, `next_page_url`, `prev_cursor`, and `prev_page_url`.
+
+<a name="resource-collections"></a>
+### Resource collections
+
+An API that returns a resource collection of a paginator from PHP Laravel, such as `UserResource::collection($users)` or `$users->toResourceCollection()`, nests the page URLs under `links` and the remaining details under `meta`. To return the same shape, so existing clients keep reading it, call `into_resource_collection` on any paginator:
+
+```rust
+use laravel::pagination::{Paginator, ResourceCollection};
+use laravel::prelude::*;
+
+pub async fn index() -> laravel::Result<Json<ResourceCollection<Paginator<User>>>> {
+    let users = User::query().order_by(User::name).paginate(15).await?;
+
+    Ok(Json(users.into_resource_collection()))
+}
+```
+
+Page 2 of `paginate(15)` serializes as follows:
+
+```json
+{
+    "data": [{ "id": 16, "name": "Taylor" }],
+    "links": {
+        "first": "https://example.com/users?page=1",
+        "last": "https://example.com/users?page=3",
+        "prev": "https://example.com/users?page=1",
+        "next": "https://example.com/users?page=3"
+    },
+    "meta": {
+        "current_page": 2,
+        "from": 16,
+        "last_page": 3,
+        "links": [
+            { "url": "https://example.com/users?page=1", "label": "&laquo; Previous", "page": 1, "active": false },
+            { "url": "https://example.com/users?page=1", "label": "1", "page": 1, "active": false },
+            { "url": "https://example.com/users?page=2", "label": "2", "page": 2, "active": true },
+            { "url": "https://example.com/users?page=3", "label": "3", "page": 3, "active": false },
+            { "url": "https://example.com/users?page=3", "label": "Next &raquo;", "page": 3, "active": false }
+        ],
+        "path": "https://example.com/users",
+        "per_page": 15,
+        "to": 30,
+        "total": 45
+    }
+}
+```
+
+For a `SimplePaginator`, `links.last` is `null` and `meta` holds `current_page`, `current_page_url`, `from`, `path`, `per_page`, and `to`. For a `CursorPaginator`, `links.first` and `links.last` are `null` and `meta` holds `path`, `per_page`, `next_cursor`, and `prev_cursor`. Call `map` before `into_resource_collection` to transform each item, as a resource's `toArray` would.
 
 <a name="rendering-links-in-views"></a>
 ### Rendering links in views
