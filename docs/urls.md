@@ -204,7 +204,7 @@ use laravel::url;
 let url = url::temporary_signed_route(invoices::download, 30.minutes(), 42)?;
 ```
 
-Laravel signs URLs using your application's `APP_KEY`, so signing fails if `APP_KEY` isn't set. Signed URLs also reserve the `signature` and `expires` query parameters, so avoid using those names for your own route or query parameters.
+Laravel signs URLs using your application's `APP_KEY`, so signing fails if `APP_KEY` isn't set. Before signing, the query parameters, including `expires`, are sorted by name, as PHP Laravel sorts them, so an application sharing its `APP_KEY` with a PHP Laravel application builds the same URL and signature for the same route and parameters. Signed URLs also reserve the `signature` and `expires` query parameters, so avoid using those names for your own route or query parameters.
 
 <a name="validating-signed-route-requests"></a>
 ### Validating signed route requests

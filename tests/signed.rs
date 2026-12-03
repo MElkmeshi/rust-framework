@@ -261,6 +261,39 @@ async fn temporary_signed_routes_keep_expires_in_the_query_even_when_a_route_par
 }
 
 #[tokio::test]
+async fn signed_urls_sort_their_parameters_and_sign_them_as_laravel_does() {
+    use laravel::time::ToSpan;
+
+    const KEY: &str = "base64:2fl+Ktvkfl+Fuz4Qp/A75G2RTiWVA/ZoKZvp6fiiM10=";
+
+    let app = app_with_key(Some(KEY.to_owned()));
+    app.travel_to("2026-10-05T09:00:00Z".parse::<laravel::time::Timestamp>().unwrap());
+    let (signed, temporary) = app
+        .scope(async || {
+            let parameters = || [("source", "mail"), ("user", "1"), ("list", "news")];
+
+            (
+                laravel::url::signed_route(unsubscribe, parameters()).unwrap(),
+                laravel::url::temporary_signed_route(unsubscribe, 1.hour(), parameters()).unwrap(),
+            )
+        })
+        .await;
+
+    assert_eq!(
+        signed,
+        "http://localhost/unsubscribe/1?list=news&source=mail\
+         &signature=1f29def8304b942af278f43501293dd21cb509fcc6de9da50c167a835254529f"
+    );
+    assert_eq!(
+        temporary,
+        "http://localhost/unsubscribe/1?expires=1791194400&list=news&source=mail\
+         &signature=d621c593e365ba7c4b7bfa095a49516bb17eea61af57973c564ca1d68d3eee1f"
+    );
+    app.get(path(&signed)).await.assert_ok();
+    app.get(path(&temporary)).await.assert_ok();
+}
+
+#[tokio::test]
 async fn urls_cant_be_signed_without_a_key() {
     let error = app_with_key(None)
         .scope(async || laravel::url::signed_route(unsubscribe, 1))

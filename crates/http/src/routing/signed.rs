@@ -1,4 +1,3 @@
-use std::fmt::Write;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use super::handler::{HandlerId, RouteHandler};
@@ -14,7 +13,9 @@ const SIGNATURE: &str = "signature";
 const EXPIRES: &str = "expires";
 
 /// The signed absolute URL of the route a handler handles. Laravel builds the URL as
-/// [`url::route`](crate::url::route) does, and adds a `signature` query parameter.
+/// [`url::route`](crate::url::route) does, and adds a `signature` query parameter. As in Laravel,
+/// the query parameters are sorted by name, so the same route and parameters give the same URL and
+/// signature that a Laravel application with the same `APP_KEY` would.
 ///
 /// The signature covers the scheme, host, path, and query string, so changing any part of the
 /// URL, such as a parameter, invalidates it. Laravel checks a request against the scheme and host
@@ -57,7 +58,8 @@ where
 /// is either a length of time from now, such as `30.minutes()`, or the [`Moment`] the URL expires
 /// at.
 ///
-/// The URL carries the expiration in an `expires` query parameter that the signature covers.
+/// The URL carries the expiration in an `expires` query parameter that the signature covers, sorted
+/// among the other query parameters as Laravel sorts it.
 ///
 /// ```no_run
 /// # mod invoices { pub async fn download() {} }
@@ -118,13 +120,25 @@ fn sign_route(
         )));
     }
 
-    let Destination { origin, mut path } =
+    let Destination { origin, path } =
         context
             .part::<crate::routing::RouteTable>()
             .destination(handler, params, context.origin())?;
+    let (path, query) = path.split_once('?').unwrap_or((&path, ""));
+    let mut parameters: Vec<String> = query
+        .split('&')
+        .filter(|part| !part.is_empty())
+        .map(str::to_owned)
+        .collect();
     if let Some(expires) = expires {
-        let separator = if path.contains('?') { '&' } else { '?' };
-        let _ = write!(path, "{separator}{EXPIRES}={}", unix_seconds(expires));
+        parameters.push(format!("{EXPIRES}={}", unix_seconds(expires)));
+    }
+    parameters.sort_by_cached_key(|part| decode(part).0);
+
+    let mut path = path.to_owned();
+    if !parameters.is_empty() {
+        path.push('?');
+        path.push_str(&parameters.join("&"));
     }
     sign_path(&context.config().app, &origin, &path)
 }
