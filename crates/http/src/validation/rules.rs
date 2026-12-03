@@ -260,6 +260,7 @@ enum Kind {
     Extensions(Vec<String>),
     MinKilobytes(usize),
     MaxKilobytes(usize),
+    Dimensions(super::Dimensions),
 }
 
 impl Rule {
@@ -1085,6 +1086,19 @@ impl Rule {
         Self::new(Kind::MaxKilobytes(max))
     }
 
+    /// Requires an uploaded JPEG, PNG, GIF, BMP, or WebP image whose width and height in pixels meet
+    /// each limit of the [`Dimensions`](super::Dimensions). The rule reads the size from the image's
+    /// header. For a list, every image must pass.
+    ///
+    /// ```
+    /// use laravel::validation::{Dimensions, Rule, Rules};
+    /// let rules = Rules::new().field("avatar", [Rule::required(), Rule::dimensions(Dimensions::new().min_width(100).ratio(1.0))]);
+    /// ```
+    #[must_use]
+    pub const fn dimensions(dimensions: super::Dimensions) -> Self {
+        Self::new(Kind::Dimensions(dimensions))
+    }
+
     /// Requires a nonempty value when another field has a given value.
     ///
     /// A string matches only the exact same string. A boolean or number also matches input that
@@ -1528,7 +1542,8 @@ impl Kind {
             | Self::File
             | Self::Image
             | Self::Mimes(_)
-            | Self::Extensions(_) => true,
+            | Self::Extensions(_)
+            | Self::Dimensions(_) => true,
             _ => false,
         }
     }
@@ -1695,6 +1710,7 @@ impl Kind {
             Self::Extensions(extensions) => files::extensions(field, extensions),
             Self::MinKilobytes(min) => files::min_kilobytes(field, *min),
             Self::MaxKilobytes(max) => files::max_kilobytes(field, *max),
+            Self::Dimensions(limits) => files::dimensions(field, limits).await,
         };
         failure.map_or(Ok(()), |failure| Err(RuleError::invalid(field.message(&failure))))
     }
@@ -1810,6 +1826,7 @@ impl Kind {
             | Self::Extensions(_)
             | Self::MinKilobytes(_)
             | Self::MaxKilobytes(_)
+            | Self::Dimensions(_)
             | Self::Database(_) => false,
         }
     }

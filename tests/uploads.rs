@@ -151,6 +151,22 @@ struct Cover {
     caption: Option<String>,
 }
 
+#[derive(serde::Deserialize, Validate)]
+#[validate(anyone)]
+struct Banner {
+    #[validate(
+        required,
+        dimensions(min_width = 3, max_width = 100, min_height = 2, max_height = 67)
+    )]
+    image: UploadedFile,
+    #[validate(dimensions(ratio = 3 / 2))]
+    wide: Option<UploadedFile>,
+    #[validate(dimensions(width = 2, height = 2))]
+    square: Option<UploadedFile>,
+    #[validate(dimensions(min_ratio = 1, max_ratio = 2))]
+    landscape: Option<UploadedFile>,
+}
+
 fn png(size: usize) -> Vec<u8> {
     [PNG, &vec![0; size - PNG.len()]].concat()
 }
@@ -196,6 +212,20 @@ fn app_with(configure: impl FnOnce(&mut laravel::config::Config) + 'static) -> A
                         _ => "?".to_owned(),
                     });
                     items.collect::<Vec<_>>().join(" ")
+                });
+                route.post("/banner", async |Valid(banner): Valid<Banner>| {
+                    let names = [
+                        Some(&banner.image),
+                        banner.wide.as_ref(),
+                        banner.square.as_ref(),
+                        banner.landscape.as_ref(),
+                    ];
+                    names
+                        .into_iter()
+                        .flatten()
+                        .map(UploadedFile::client_name)
+                        .collect::<Vec<_>>()
+                        .join(" ")
                 });
                 route.post("/portrait", async |Valid(portrait): Valid<Portrait>| {
                     portrait
@@ -671,6 +701,78 @@ async fn fake_images_are_pngs_of_the_size_asked_for() {
 #[should_panic(expected = "a fake image is a PNG, so its name ends in `.png`, not `me.jpg`")]
 fn fake_images_need_a_png_name() {
     let _ = Attachment::fake_image("me.jpg", 1, 1);
+}
+
+#[tokio::test]
+async fn dimensions_checks_the_images_width_and_height() {
+    let app = app();
+    let banner = |image: Attachment| app.post("/banner").attach("image", image);
+    let invalid = [("image", "The image field has invalid image dimensions.")];
+
+    banner(Attachment::fake_image("small.png", 3, 2))
+        .await
+        .assert_ok()
+        .assert_see("small.png");
+    banner(Attachment::fake_image("widest.png", 100, 2)).await.assert_ok();
+    banner(Attachment::fake_image("tallest.png", 3, 67)).await.assert_ok();
+    banner(Attachment::fake_image("narrow.png", 2, 2))
+        .await
+        .assert_invalid_messages(&invalid);
+    banner(Attachment::fake_image("wide.png", 101, 2))
+        .await
+        .assert_invalid_messages(&invalid);
+    banner(Attachment::fake_image("short.png", 3, 1))
+        .await
+        .assert_invalid_messages(&invalid);
+    banner(Attachment::fake_image("tall.png", 3, 68))
+        .await
+        .assert_invalid_messages(&invalid);
+    banner(Attachment::from_data("Just text", "me.png"))
+        .await
+        .assert_invalid_messages(&invalid);
+    app.post("/banner")
+        .form([("image", "me.png")])
+        .await
+        .assert_invalid_messages(&invalid);
+}
+
+#[tokio::test]
+async fn dimensions_allows_laravels_ratio_tolerance() {
+    let app = app();
+    let banner = |field: &'static str, image: Attachment| {
+        app.post("/banner")
+            .attach("image", Attachment::fake_image("image.png", 3, 2))
+            .attach(field, image)
+    };
+
+    banner("wide", Attachment::fake_image("exact.png", 3, 2))
+        .await
+        .assert_ok()
+        .assert_see("image.png exact.png");
+    banner("wide", Attachment::fake_image("close.png", 7, 5))
+        .await
+        .assert_ok();
+    banner("wide", Attachment::fake_image("off.png", 9, 5))
+        .await
+        .assert_invalid_messages(&[("wide", "The wide field has invalid image dimensions.")]);
+    banner("square", Attachment::fake_image("square.png", 2, 2))
+        .await
+        .assert_ok();
+    banner("square", Attachment::fake_image("tall.png", 2, 3))
+        .await
+        .assert_invalid_messages(&[("square", "The square field has invalid image dimensions.")]);
+    banner("landscape", Attachment::fake_image("square.png", 2, 2))
+        .await
+        .assert_ok();
+    banner("landscape", Attachment::fake_image("wide.png", 4, 2))
+        .await
+        .assert_ok();
+    banner("landscape", Attachment::fake_image("too-wide.png", 6, 2))
+        .await
+        .assert_invalid_messages(&[("landscape", "The landscape field has invalid image dimensions.")]);
+    banner("landscape", Attachment::fake_image("tall.png", 2, 4))
+        .await
+        .assert_invalid_messages(&[("landscape", "The landscape field has invalid image dimensions.")]);
 }
 
 #[tokio::test]

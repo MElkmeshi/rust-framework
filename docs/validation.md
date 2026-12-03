@@ -1463,8 +1463,11 @@ Use `Option<UploadedFile>` for an optional file. For an `<input type="file" mult
 | `extensions("csv")` | A file whose name has one of these extensions |
 | `min_kilobytes(10)` | A file of at least 10 kilobytes |
 | `max_kilobytes(2048)` | A file of at most 2,048 kilobytes |
+| `dimensions(min_width = 100, ratio = 3 / 2)` | A JPEG, PNG, GIF, BMP, or WebP image whose size meets each limit |
 
 `image` and `mimes` check the file's contents, not the name the user gave it, so a renamed text file fails `image`. SVG fails `image`, because an SVG can carry scripts.
+
+`dimensions` reads the image's width and height in pixels from its header and takes any of `width`, `height`, `min_width`, `max_width`, `min_height`, and `max_height`, and the width-to-height ratios `ratio`, `min_ratio`, and `max_ratio`, written as `1.5` or `3 / 2`. As in Laravel Classic, a ratio allows a small difference that shrinks as the image grows, so a 1000 by 667 image passes `ratio = 3 / 2`. A file that isn't one of these images fails, and so does an SVG. With the `Rules` builder, pass a `Dimensions` to `Rule::dimensions`, as in `Rule::dimensions(Dimensions::new().min_width(100).ratio(1.5))`. To read an upload's size yourself, call `dimensions().await` on the `UploadedFile`.
 
 A text format such as CSV has nothing in its contents that identifies it, so `mimes("csv")` rejects every CSV file. Check those files with `extensions` instead. It only looks at the end of the file's name (like `.csv`), so it can't tell whether a file named `contacts.csv` really is a CSV.
 

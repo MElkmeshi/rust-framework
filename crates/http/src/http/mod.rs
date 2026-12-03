@@ -6,6 +6,7 @@ pub(crate) mod flash;
 pub(crate) mod html;
 #[doc(hidden)]
 pub mod identity;
+mod image_size;
 pub(crate) mod input;
 mod into_response;
 mod json;

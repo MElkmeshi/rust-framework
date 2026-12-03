@@ -296,6 +296,22 @@ fn misuse_names_the_expected_syntax_or_the_intended_rule() {
             quote!(#[validate(unique("users", 5))]),
             "expected `unique(Model::column)`, `unique(\"table\")`, or `unique(\"table\", \"column\")`, and optionally `ignore = user`, `ignore = user(\"column\")`, `ignore = route::<Model>(\"parameter\")`, or `filter = col(\"active\").eq(true)`",
         ),
+        (
+            quote!(#[validate(dimensions)]),
+            "expected `dimensions(min_width = 100, max_width = 1000, min_height = 100, max_height = 1000, width = 640, height = 480, ratio = 3 / 2, min_ratio = 1, max_ratio = 2)` with at least one limit",
+        ),
+        (
+            quote!(#[validate(dimensions(depth = 3))]),
+            "expected `dimensions(min_width = 100, max_width = 1000, min_height = 100, max_height = 1000, width = 640, height = 480, ratio = 3 / 2, min_ratio = 1, max_ratio = 2)` with at least one limit",
+        ),
+        (
+            quote!(#[validate(dimensions(width = 3, width = 4))]),
+            "`width` is set twice",
+        ),
+        (
+            quote!(#[validate(dimensions(ratio = 3 / 0))]),
+            "expected a positive ratio",
+        ),
         (quote!(#[validate(foo)]), "validation rule `foo` doesn't exist"),
         (
             quote!(#[validate(Slug::RULE = 3)]),

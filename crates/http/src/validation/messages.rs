@@ -330,6 +330,7 @@ fn default(rule: &str) -> &'static str {
         "extensions" => "The :attribute field must have one of the following extensions: :values.",
         "min_kilobytes" => "The :attribute field must be at least :min kilobytes.",
         "max_kilobytes" => "The :attribute field must not be greater than :max kilobytes.",
+        "dimensions" => "The :attribute field has invalid image dimensions.",
         _ => "The :attribute field is invalid.",
     }
 }

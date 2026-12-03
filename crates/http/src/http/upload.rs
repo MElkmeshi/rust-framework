@@ -157,6 +157,20 @@ impl UploadedFile {
         self.0.size
     }
 
+    /// The image's width and height in pixels, read from the header of a JPEG, PNG, GIF, BMP, or
+    /// WebP file without decoding the image. Returns `None` for other files, such as an SVG.
+    ///
+    /// ```no_run
+    /// use laravel::http::UploadedFile;
+    ///
+    /// async fn is_landscape(photo: &UploadedFile) -> bool {
+    ///     photo.dimensions().await.is_some_and(|(width, height)| width > height)
+    /// }
+    /// ```
+    pub async fn dimensions(&self) -> Option<(u32, u32)> {
+        super::image_size::read(&self.0.path).await
+    }
+
     /// The temporary file's path. Laravel deletes the file once the request and every clone are
     /// done with it.
     #[must_use]

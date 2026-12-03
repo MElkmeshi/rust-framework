@@ -34,6 +34,7 @@ pub use laravel_core::validation::Sometimes;
 pub use passwords::PasswordRule;
 mod dates;
 mod files;
+pub use files::Dimensions;
 #[doc(hidden)]
 pub mod messages;
 mod numeric;

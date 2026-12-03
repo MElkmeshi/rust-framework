@@ -143,6 +143,7 @@ pub(super) const BUILTINS: &[Builtin] = {
         rule("extensions", Choices),
         rule("min_kilobytes", Count),
         rule("max_kilobytes", Count),
+        rule("dimensions", DimensionsOptions),
     ]
 };
 
@@ -166,6 +167,7 @@ pub(super) enum Arguments {
     Lookup,
     UniqueLookup,
     PasswordOptions,
+    DimensionsOptions,
 }
 
 impl Arguments {
@@ -188,6 +190,9 @@ impl Arguments {
             Self::PasswordOptions => {
                 format!("expected `{name}` or `{name}(min = 8, max = 64, letters, mixed_case, numbers, symbols)`")
             }
+            Self::DimensionsOptions => format!(
+                "expected `{name}(min_width = 100, max_width = 1000, min_height = 100, max_height = 1000, width = 640, height = 480, ratio = 3 / 2, min_ratio = 1, max_ratio = 2)` with at least one limit"
+            ),
             Self::Lookup => format!(
                 "expected `{name}(Model::column)`, `{name}(\"table\")`, or `{name}(\"table\", \"column\")`, and optionally `filter = col(\"active\").eq(true)`"
             ),
@@ -448,6 +453,38 @@ impl Arguments {
                 let min = min.unwrap_or(8);
                 quote!(#rule::from(::laravel::validation::PasswordRule::min(#min) #(#calls)*))
             }
+            (Self::DimensionsOptions, Shape::Listed(content)) => {
+                let mut calls = Vec::new();
+                let mut seen = Vec::new();
+                while !content.is_empty() {
+                    let option: syn::Ident = content.parse().map_err(fix)?;
+                    let name = option.to_string();
+                    if seen.contains(&name) {
+                        return Err(syn::Error::new(option.span(), format!("`{name}` is set twice")));
+                    }
+                    content.parse::<Token![=]>().map_err(fix)?;
+                    match name.as_str() {
+                        "width" | "height" | "min_width" | "max_width" | "min_height" | "max_height" => {
+                            let pixels: LitInt = content.parse().map_err(fix)?;
+                            let pixels: u32 = pixels.base10_parse().map_err(fix)?;
+                            calls.push(quote!(.#option(#pixels)));
+                        }
+                        "ratio" | "min_ratio" | "max_ratio" => {
+                            let ratio = proc_macro2::Literal::f64_suffixed(parse_ratio(&content)?);
+                            calls.push(quote!(.#option(#ratio)));
+                        }
+                        _ => return Err(usage(option.span())),
+                    }
+                    seen.push(name);
+                    if content.parse::<Option<Token![,]>>()?.is_none() {
+                        break;
+                    }
+                }
+                if !content.is_empty() || seen.is_empty() {
+                    return Err(usage(span));
+                }
+                quote!(#rule::dimensions(::laravel::validation::Dimensions::new() #(#calls)*))
+            }
             (Self::Bounds, Shape::Listed(content)) => {
                 let bounds: Vec<Expr> = content
                     .parse_terminated(numeric_literal, Token![,])?
@@ -507,6 +544,27 @@ fn strings(input: ParseStream<'_>) -> syn::Result<Vec<LitStr>> {
         .parse_terminated(<LitStr as Parse>::parse, Token![,])?
         .into_iter()
         .collect())
+}
+
+/// A positive ratio, written as a number such as `1.5` or as a fraction such as `3 / 2`.
+fn parse_ratio(input: ParseStream<'_>) -> syn::Result<f64> {
+    let number = |input: ParseStream<'_>| -> syn::Result<f64> {
+        let literal: syn::Lit = input.parse()?;
+        match &literal {
+            syn::Lit::Int(value) => value.base10_parse(),
+            syn::Lit::Float(value) => value.base10_parse(),
+            _ => Err(syn::Error::new_spanned(&literal, "expected a number")),
+        }
+    };
+    let span = input.span();
+    let mut ratio = number(input)?;
+    if input.parse::<Option<Token![/]>>()?.is_some() {
+        ratio /= number(input)?;
+    }
+    if !ratio.is_finite() || ratio <= 0.0 {
+        return Err(syn::Error::new(span, "expected a positive ratio"));
+    }
+    Ok(ratio)
 }
 
 fn counts(input: ParseStream<'_>) -> syn::Result<Vec<usize>> {
