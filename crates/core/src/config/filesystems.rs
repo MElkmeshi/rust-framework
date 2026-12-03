@@ -185,13 +185,17 @@ impl std::fmt::Debug for S3Credentials {
 
 /// A disk that stores files in an S3-compatible bucket.
 ///
-/// The disk's requests send no ACL, so the bucket's policy decides who may download its files.
+/// Unless the disk has a [`visibility`](Self::visibility()), its requests send no ACL, so the
+/// bucket's policy decides who may download its files. With a visibility, every write sends it as
+/// the object's ACL, as buckets without a public bucket policy, such as DigitalOcean Spaces, need.
 ///
 /// ```
-/// use laravel::config::filesystems::S3Disk;
+/// use laravel::config::filesystems::{S3Disk, Visibility};
 ///
 /// let documents = S3Disk::new("acme-documents", "eu-west-1")
 ///     .public_url("https://documents.example.com");
+///
+/// let avatars = S3Disk::new("acme-avatars", "eu-west-1").visibility(Visibility::Public);
 /// ```
 #[derive(Debug, Clone)]
 #[must_use]
@@ -210,6 +214,9 @@ pub struct S3Disk {
     pub credentials: Option<S3Credentials>,
     /// The base of the disk's public URLs, such as a CDN's URL, read from `AWS_URL`.
     pub public_url: Option<String>,
+    /// The ACL that writes give their objects, or `None` to send no ACL and leave access to the
+    /// bucket's policy.
+    pub visibility: Option<Visibility>,
 }
 
 impl S3Disk {
@@ -248,6 +255,7 @@ impl S3Disk {
             path_style: false,
             credentials: None,
             public_url: None,
+            visibility: None,
         }
     }
 
@@ -280,6 +288,26 @@ impl S3Disk {
         self.public_url = Some(url.into());
         self
     }
+
+    /// Gives the objects that the disk writes this visibility, sent as their ACL. Copies and
+    /// directories get it too.
+    pub fn visibility(mut self, visibility: Visibility) -> Self {
+        self.visibility = Some(visibility);
+        self
+    }
+}
+
+/// Who may download a stored file.
+///
+/// An S3 disk sends it as an object's ACL: `public-read` for [`Public`](Self::Public) and
+/// `private` for [`Private`](Self::Private). Local and Laravel Cloud disks set the visibility of
+/// the whole disk, with [`LocalDisk::public()`] and a Laravel Cloud bucket's public URL.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Visibility {
+    /// Anyone may download the file from its public URL.
+    Public,
+    /// Only signed temporary URLs may download the file.
+    Private,
 }
 
 /// A disk that stores files in a Laravel Cloud Object Storage bucket.

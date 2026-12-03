@@ -1,6 +1,6 @@
 use super::{bucket::Bucket as _, error, local::Local};
 use crate::Result;
-use crate::config::filesystems::Promotion;
+use crate::config::filesystems::{Promotion, Visibility};
 use crate::stream::{Stream, StreamExt, TryStreamExt};
 use bytes::{Bytes, BytesMut};
 use std::{fmt, pin::Pin, sync::Arc, time::SystemTime};
@@ -64,7 +64,7 @@ impl fmt::Debug for ReadFile {
 /// Operations on a local disk panic outside an application context. To use a disk in a task,
 /// spawn the task with [`laravel::task::spawn`](crate::task::spawn), not `tokio::spawn`.
 #[derive(Clone, Debug)]
-pub struct Disk(pub(crate) Arc<Backend>);
+pub struct Disk(pub(crate) Arc<Backend>, pub(crate) Option<Visibility>);
 
 pub(crate) enum Backend {
     Store(Store),
@@ -195,7 +195,7 @@ impl Disk {
 
     async fn write_boxed(&self, path: &str, stream: ByteStream) -> Result<()> {
         let path = normalize(path, false)?;
-        self.write_store().write(&path, stream).await
+        self.write_store().write(&path, stream, self.1).await
     }
 
     /// Writes a stream to `path`, replacing any file there. A local disk replaces the file only after
@@ -474,6 +474,70 @@ impl Disk {
         crate::error::returned_here(async move { Ok(self.metadata(path).await?.content_type) })
     }
 
+    /// Returns the same disk, writing files with `visibility` instead of the disk's own. Writes,
+    /// copies, and directories that go through the returned disk use it, like passing a
+    /// visibility to a write in Laravel.
+    ///
+    /// ```no_run
+    /// # async fn example() -> laravel::Result<()> {
+    /// use laravel::storage::{self, Visibility};
+    ///
+    /// storage::disk("s3")?
+    ///     .with_visibility(Visibility::Public)
+    ///     .put("avatars/1.png", "...")
+    ///     .await?;
+    /// # Ok(()) }
+    /// ```
+    ///
+    /// An S3 disk sends the visibility as each object's ACL. Local and Laravel Cloud disks set the
+    /// visibility of the whole disk, so they write as usual.
+    #[must_use]
+    pub fn with_visibility(&self, visibility: Visibility) -> Self {
+        Self(self.0.clone(), Some(visibility))
+    }
+
+    /// Returns who may download a file. An S3 disk reads the object's ACL, which is public when it
+    /// lets everyone read the object. A local disk is public when it is [mounted
+    /// publicly](crate::config::filesystems::LocalDisk::public), and a Laravel Cloud disk when its
+    /// bucket has a public URL. A read-through disk asks the disk that has the file.
+    ///
+    /// # Errors
+    ///
+    /// Fails with [`NotFound`](super::NotFound) when the file doesn't exist, with
+    /// [`InvalidPath`](super::InvalidPath) for an invalid path, or when the disk can't be read.
+    ///
+    /// # Panics
+    ///
+    /// On a local disk, panics outside an application context.
+    #[track_caller]
+    pub fn visibility(&self, path: &str) -> impl Future<Output = Result<Visibility>> + Send {
+        crate::error::returned_here(async move {
+            let path = normalize(path, false)?;
+            self.read_store(&path).await?.visibility(&path).await
+        })
+    }
+
+    /// Changes who may download a file. An S3 disk replaces the object's ACL. Local and Laravel
+    /// Cloud disks set the visibility of the whole disk, so they only accept the visibility they
+    /// already have. A read-through disk changes the file on the disk that has it.
+    ///
+    /// # Errors
+    ///
+    /// Fails with [`NotFound`](super::NotFound) when the file doesn't exist, with
+    /// [`InvalidPath`](super::InvalidPath) for an invalid path, when a local or Laravel Cloud
+    /// disk has another visibility, or when the disk can't be written.
+    ///
+    /// # Panics
+    ///
+    /// On a local disk, panics outside an application context.
+    #[track_caller]
+    pub fn set_visibility(&self, path: &str, visibility: Visibility) -> impl Future<Output = Result<()>> + Send {
+        crate::error::returned_here(async move {
+            let path = normalize(path, false)?;
+            self.read_store(&path).await?.set_visibility(&path, visibility).await
+        })
+    }
+
     /// Deletes a file. Deleting a missing file succeeds. A read-through disk deletes the file from
     /// its fallback, then from its primary.
     ///
@@ -668,7 +732,9 @@ impl Disk {
             ));
         }
         if let Backend::Store(source) = &*self.0
-            && destination_store.copy_from(source, &path, &destination_path).await?
+            && destination_store
+                .copy_from(source, &path, &destination_path, destination.1)
+                .await?
         {
             if delete {
                 self.delete(&path).await?;
@@ -743,7 +809,7 @@ impl Disk {
     pub fn make_directory(&self, path: &str) -> impl Future<Output = Result<()>> + Send {
         crate::error::returned_here(async move {
             let path = normalize(path, false)?;
-            self.write_store().make_directory(&path).await
+            self.write_store().make_directory(&path, self.1).await
         })
     }
     /// Whether a directory exists. A read-through disk checks its primary, then its fallback.
@@ -863,8 +929,63 @@ impl Store {
             .map_err(|error| self.failed("read", path, error))
     }
 
-    async fn write(&self, path: &str, stream: ByteStream) -> Result<()> {
-        on_driver!(self, driver => driver.write(path, stream).await).map_err(|error| self.failed("write", path, error))
+    #[cfg_attr(not(feature = "s3"), allow(unused_variables))]
+    async fn write(&self, path: &str, stream: ByteStream, visibility: Option<Visibility>) -> Result<()> {
+        match (self, visibility) {
+            #[cfg(feature = "s3")]
+            (Self::S3(s3), Some(visibility)) => s3.with_visibility(visibility).write(path, stream).await,
+            _ => on_driver!(self, driver => driver.write(path, stream).await),
+        }
+        .map_err(|error| self.failed("write", path, error))
+    }
+
+    async fn visibility(&self, path: &str) -> Result<Visibility> {
+        match self {
+            #[cfg(feature = "s3")]
+            Self::S3(s3) => s3
+                .visibility(path)
+                .await
+                .map_err(|error| self.failed("read", path, error)),
+            _ => {
+                self.metadata(path).await?;
+                Ok(self.disk_visibility())
+            }
+        }
+    }
+
+    async fn set_visibility(&self, path: &str, visibility: Visibility) -> Result<()> {
+        match self {
+            #[cfg(feature = "s3")]
+            Self::S3(s3) => s3
+                .set_visibility(path, visibility)
+                .await
+                .map_err(|error| self.failed("change the visibility of", path, error)),
+            _ => {
+                self.metadata(path).await?;
+                if visibility == self.disk_visibility() {
+                    return Ok(());
+                }
+                Err(self.failed(
+                    "change the visibility of",
+                    path,
+                    error::unsupported("this disk sets the visibility of the whole disk, not of each file"),
+                ))
+            }
+        }
+    }
+
+    fn disk_visibility(&self) -> Visibility {
+        let public = match self {
+            Self::Local(local) => local.public,
+            #[cfg(feature = "s3")]
+            Self::S3(s3) => s3.config.visibility == Some(Visibility::Public),
+            Self::LaravelCloud(cloud) => cloud.public_url().is_some(),
+        };
+        if public {
+            Visibility::Public
+        } else {
+            Visibility::Private
+        }
     }
 
     async fn metadata(&self, path: &str) -> Result<Metadata> {
@@ -875,9 +996,14 @@ impl Store {
         on_driver!(self, driver => driver.delete(path).await).map_err(|error| self.failed("delete", path, error))
     }
 
-    async fn make_directory(&self, path: &str) -> Result<()> {
-        on_driver!(self, driver => driver.make_directory(path).await)
-            .map_err(|error| self.failed("create", path, error))
+    #[cfg_attr(not(feature = "s3"), allow(unused_variables))]
+    async fn make_directory(&self, path: &str, visibility: Option<Visibility>) -> Result<()> {
+        match (self, visibility) {
+            #[cfg(feature = "s3")]
+            (Self::S3(s3), Some(visibility)) => s3.with_visibility(visibility).make_directory(path).await,
+            _ => on_driver!(self, driver => driver.make_directory(path).await),
+        }
+        .map_err(|error| self.failed("create", path, error))
     }
 
     async fn directory_exists(&self, path: &str) -> Result<bool> {
@@ -911,10 +1037,25 @@ impl Store {
 
     /// Copies an object between buckets on the bucket's side. Returns `false` when the stores
     /// can't, so the caller streams the bytes instead.
-    async fn copy_from(&self, source: &Store, path: &str, destination: &str) -> Result<bool> {
+    #[cfg_attr(not(feature = "s3"), allow(unused_variables))]
+    async fn copy_from(
+        &self,
+        source: &Store,
+        path: &str,
+        destination: &str,
+        visibility: Option<Visibility>,
+    ) -> Result<bool> {
         match (source, self) {
             #[cfg(feature = "s3")]
-            (Self::S3(source), Self::S3(target)) => target.copy_from(source, path, destination).await,
+            (Self::S3(source), Self::S3(target)) => match visibility {
+                Some(visibility) => {
+                    target
+                        .with_visibility(visibility)
+                        .copy_from(source, path, destination)
+                        .await
+                }
+                None => target.copy_from(source, path, destination).await,
+            },
             (Self::LaravelCloud(source), Self::LaravelCloud(target)) => {
                 target.copy_from(source, path, destination).await
             }

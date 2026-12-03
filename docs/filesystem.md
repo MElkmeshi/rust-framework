@@ -17,6 +17,7 @@
     - [Streaming large files](#streaming-large-files)
     - [Copying and moving files](#copying-and-moving-files)
     - [File uploads](#file-uploads)
+    - [File visibility](#file-visibility)
 - [Deleting files](#deleting-files)
 - [Directories](#directories)
 - [Testing](#testing)
@@ -35,7 +36,7 @@ Files live on named disks, where each disk maps to either a local directory or a
 | --- | --- | --- |
 | `local` | `storage/app/private` (default disk). | Your handlers and [temporary URLs](#temporary-urls). |
 | `public` | `storage/app/public`. | Publicly downloadable from `/storage`. |
-| `s3` | Bucket configured via `AWS_*` variables. | Controlled by your bucket policy. |
+| `s3` | Bucket configured via `AWS_*` variables. | Controlled by your bucket policy, or by object ACLs when you give the disk a [visibility](#file-visibility). |
 
 Most applications only need these built-in disks. To add another disk, create a `src/config/filesystems.rs` [configuration file](configuration.md#config-files) starting from `Filesystems::from_env` and register your disk. Local disk roots are resolved relative to your application's base path:
 
@@ -139,9 +140,9 @@ AWS_USE_PATH_STYLE_ENDPOINT=true
 AWS_URL=https://cdn.example.com
 ```
 
-`AWS_URL` sets the base URL for [public file URLs](#file-urls), for example a CDN domain. Your bucket's policy controls whether files are publicly readable; Laravel never alters object ACLs, so generating a public URL for a private bucket does not expose the file.
+`AWS_URL` sets the base URL for [public file URLs](#file-urls), for example a CDN domain. By default, the disk sends no object ACLs, so your bucket's policy controls whether files are publicly readable, and generating a public URL for a private bucket does not expose the file. Buckets without a public bucket policy, such as most DigitalOcean Spaces, need each object's ACL instead: give the disk a [visibility](#file-visibility) to send one with every write.
 
-To configure an additional S3 bucket, add an `S3Disk` in `src/config/filesystems.rs`. You may chain `credentials`, `endpoint`, `path_style`, and `public_url` to customize the disk:
+To configure an additional S3 bucket, add an `S3Disk` in `src/config/filesystems.rs`. You may chain `credentials`, `endpoint`, `path_style`, `public_url`, and `visibility` to customize the disk:
 
 ```rust
 use laravel::config::filesystems::S3Disk;
@@ -461,6 +462,44 @@ pub async fn update(
 `extension()` inspects the file's contents rather than the client-supplied filename, so after the `image` validation rule passes, it is guaranteed to be a valid image extension like `png` or `jpg`.
 
 Never pass `client_name` to `store_as`, since users control that value and could overwrite another user's file. To learn more about inspecting uploaded files, check out the [file uploads](requests.md#files) section of the requests guide.
+
+<a name="file-visibility"></a>
+### File visibility
+
+A file's visibility says whether anyone may download it from its [public URL](#file-urls) (`Visibility::Public`) or only through [temporary URLs](#temporary-urls) (`Visibility::Private`). On S3 disks, Laravel sends it as the object's ACL: `public-read` or `private`. To give every file that an S3 disk writes, copies, or creates as a directory the same visibility, as Laravel's `'visibility' => 'public'` disk option does, chain `visibility` onto the disk:
+
+```rust
+use laravel::config::filesystems::{S3Disk, Visibility};
+
+filesystems.add_disk(
+    "spaces",
+    S3Disk::from_env(env)
+        .endpoint("https://fra1.digitaloceanspaces.com")
+        .visibility(Visibility::Public),
+);
+```
+
+To choose the visibility of a single write, call `with_visibility` on the disk, as passing `'public'` to `Storage::put` does in Laravel. The returned disk writes, copies, and creates directories with that visibility:
+
+```rust
+use laravel::storage::{self, Visibility};
+
+let s3 = storage::disk("s3")?;
+
+s3.with_visibility(Visibility::Public).put("avatars/1.png", contents).await?;
+
+s3.with_visibility(Visibility::Public).put_file("avatars", &form.avatar).await?;
+```
+
+Use `visibility` and `set_visibility` to read or change a stored file's visibility:
+
+```rust
+if s3.visibility("avatars/1.png").await? == Visibility::Private {
+    s3.set_visibility("avatars/1.png", Visibility::Public).await?;
+}
+```
+
+Local and Laravel Cloud disks set the visibility of the whole disk instead of each file: a local disk is public when it is mounted with `.public()`, and a Laravel Cloud bucket when it has a public URL. Their writes ignore `with_visibility`, so code that writes public files still works against a [fake](#testing) disk, and `set_visibility` fails unless it asks for the visibility that the disk already has.
 
 <a name="deleting-files"></a>
 ## Deleting files

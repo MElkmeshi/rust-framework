@@ -1,12 +1,12 @@
 use super::bucket::{Bucket, Head, ListPage, Object, Range, backend, invalid_response};
 use super::{Metadata, error};
 use crate::Result;
-use crate::config::filesystems::S3Disk;
+use crate::config::filesystems::{S3Disk, Visibility};
 use aws_sdk_s3::{
     Client,
     config::{Credentials, Region},
     primitives::{ByteStream as AwsStream, DateTime},
-    types::{CompletedMultipartUpload, CompletedPart},
+    types::{CompletedMultipartUpload, CompletedPart, ObjectCannedAcl, Permission},
 };
 use aws_smithy_http_client::tls::{Provider, rustls_provider::CryptoMode};
 use bytes::Bytes;
@@ -24,6 +24,68 @@ impl S3 {
             config,
             client: Arc::new(tokio::sync::OnceCell::new()),
         }
+    }
+
+    /// Returns the same bucket and client, writing objects with `visibility` instead of the
+    /// disk's.
+    pub fn with_visibility(&self, visibility: Visibility) -> Self {
+        let mut config = self.config.clone();
+        config.visibility = Some(visibility);
+        Self {
+            config,
+            client: self.client.clone(),
+        }
+    }
+
+    fn acl(&self) -> Option<ObjectCannedAcl> {
+        self.config.visibility.map(canned_acl)
+    }
+
+    pub async fn visibility(&self, key: &str) -> Result<Visibility> {
+        let output = self
+            .client()
+            .await
+            .get_object_acl()
+            .bucket(&self.config.bucket)
+            .key(key)
+            .send()
+            .await
+            .map_err(|e| {
+                if e.as_service_error().is_some_and(|e| e.is_no_such_key()) {
+                    error::not_found(key)
+                } else {
+                    backend(e)
+                }
+            })?;
+        let public = output.grants().iter().any(|grant| {
+            grant.permission() == Some(&Permission::Read)
+                && grant.grantee().and_then(|grantee| grantee.uri()) == Some(ALL_USERS)
+        });
+        Ok(if public {
+            Visibility::Public
+        } else {
+            Visibility::Private
+        })
+    }
+
+    pub async fn set_visibility(&self, key: &str, visibility: Visibility) -> Result<()> {
+        self.client()
+            .await
+            .put_object_acl()
+            .bucket(&self.config.bucket)
+            .key(key)
+            .acl(canned_acl(visibility))
+            .send()
+            .await
+            .map_err(|e| {
+                use aws_sdk_s3::error::ProvideErrorMetadata;
+                if e.as_service_error().is_some_and(|e| e.code() == Some("NoSuchKey")) {
+                    error::not_found(key)
+                } else {
+                    backend(e)
+                }
+            })?;
+        Ok(())
     }
 
     pub fn public_url(&self) -> Result<String> {
@@ -100,6 +162,7 @@ impl S3 {
             .bucket(&self.config.bucket)
             .key(destination)
             .copy_source(format!("{}/{key}", source.config.bucket))
+            .set_acl(self.acl())
             .send()
             .await;
         match result {
@@ -210,6 +273,7 @@ impl Bucket for S3 {
             .bucket(&self.config.bucket)
             .key(key)
             .set_content_type(content_type(key))
+            .set_acl(self.acl())
             .body(AwsStream::from(body))
             .send()
             .await
@@ -267,6 +331,7 @@ impl Bucket for S3 {
             .bucket(&self.config.bucket)
             .key(key)
             .set_content_type(content_type(key))
+            .set_acl(self.acl())
             .send()
             .await
             .map_err(backend)?;
@@ -330,6 +395,16 @@ impl Bucket for S3 {
             .await
             .map_err(backend)?;
         Ok(())
+    }
+}
+
+/// The grantee of a public object's `READ` grant.
+const ALL_USERS: &str = "http://acs.amazonaws.com/groups/global/AllUsers";
+
+fn canned_acl(visibility: Visibility) -> ObjectCannedAcl {
+    match visibility {
+        Visibility::Public => ObjectCannedAcl::PublicRead,
+        Visibility::Private => ObjectCannedAcl::Private,
     }
 }
 

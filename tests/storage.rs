@@ -567,6 +567,38 @@ async fn fakes_are_isolated_and_reject_late_installation(_app: laravel::Applicat
     assert_eq!(unknown.to_string(), "disk `unknown` isn't defined");
 }
 
+#[laravel::test(app = crate::storage::application)]
+async fn local_disks_report_their_disk_wide_visibility(_app: laravel::Application) {
+    use laravel::config::filesystems::Visibility;
+    let (_root, manager) = fixture();
+    let private = manager.disk("primary").unwrap();
+    let public = manager.disk("public").unwrap();
+    private
+        .with_visibility(Visibility::Public)
+        .put("file.txt", "a")
+        .await
+        .unwrap();
+    public.put("file.txt", "a").await.unwrap();
+
+    assert_eq!(private.get("file.txt").await.unwrap(), "a");
+    assert_eq!(private.visibility("file.txt").await.unwrap(), Visibility::Private);
+    assert_eq!(public.visibility("file.txt").await.unwrap(), Visibility::Public);
+    assert!(private.visibility("missing.txt").await.unwrap_err().is::<NotFound>());
+    private.set_visibility("file.txt", Visibility::Private).await.unwrap();
+    let error = private
+        .set_visibility("file.txt", Visibility::Public)
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("whole disk"), "{error}");
+    assert!(
+        private
+            .set_visibility("missing.txt", Visibility::Private)
+            .await
+            .unwrap_err()
+            .is::<NotFound>()
+    );
+}
+
 #[cfg(feature = "s3")]
 #[laravel::test(app = crate::storage::application)]
 async fn s3_lookup_and_presigning_are_offline_and_acl_free(_app: laravel::Application) {
@@ -722,6 +754,7 @@ mod bucket_protocol {
     struct Recording {
         requests: Vec<(Method, String, Bytes)>,
         ranges: Vec<(String, String)>,
+        acls: Vec<(Method, String, String)>,
     }
 
     struct Server {
@@ -754,7 +787,6 @@ mod bucket_protocol {
     }
 
     async fn handle(State(recording): State<Arc<Mutex<Recording>>>, request: Request) -> Response {
-        assert!(!request.headers().contains_key("x-amz-acl"));
         assert!(
             request.headers()[header::AUTHORIZATION]
                 .to_str()
@@ -767,9 +799,17 @@ mod bucket_protocol {
         let query = request.uri().query().unwrap_or_default().to_owned();
         let range = request.headers().get(header::RANGE).cloned();
         let condition = request.headers().get(header::IF_MATCH).cloned();
+        let acl = request
+            .headers()
+            .get("x-amz-acl")
+            .map(|acl| acl.to_str().unwrap().to_owned());
+        let copy = request.headers().contains_key("x-amz-copy-source");
         let body = to_bytes(request.into_body(), 10 * 1024 * 1024).await.unwrap();
         let mut recording = recording.lock().unwrap();
         recording.requests.push((method.clone(), uri, body));
+        if let Some(acl) = acl {
+            recording.acls.push((method.clone(), path.clone(), acl));
+        }
         let xml = if method == Method::HEAD {
             return Response::builder()
                 .header(header::CONTENT_LENGTH, "7")
@@ -777,6 +817,23 @@ mod bucket_protocol {
                 .header(header::CONTENT_TYPE, "text/plain")
                 .body(Body::empty())
                 .unwrap();
+        } else if method == Method::GET
+            && !path.ends_with("/missing")
+            && query.split('&').any(|pair| pair == "acl" || pair == "acl=")
+        {
+            let everyone = if path.ends_with("/public") {
+                "<Grant><Grantee xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\" xsi:type=\"Group\"><URI>http://acs.amazonaws.com/groups/global/AllUsers</URI></Grantee><Permission>READ</Permission></Grant>"
+            } else {
+                ""
+            };
+            return Response::builder()
+                .header(header::CONTENT_TYPE, "application/xml")
+                .body(Body::from(format!(
+                    "<AccessControlPolicy><Owner><ID>owner</ID></Owner><AccessControlList><Grant><Grantee xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\" xsi:type=\"CanonicalUser\"><ID>owner</ID></Grantee><Permission>FULL_CONTROL</Permission></Grant>{everyone}</AccessControlList></AccessControlPolicy>"
+                )))
+                .unwrap();
+        } else if method == Method::PUT && copy {
+            "<CopyObjectResult><ETag>\"etag\"</ETag></CopyObjectResult>"
         } else if method == Method::GET && query.contains("list-type=2") {
             if query.contains("continuation-token=") {
                 "<ListBucketResult><IsTruncated>false</IsTruncated><Contents><Key>second.txt</Key><Size>1</Size></Contents></ListBucketResult>"
@@ -840,6 +897,105 @@ mod bucket_protocol {
             .header(header::CONTENT_TYPE, "application/xml")
             .body(Body::from(xml))
             .unwrap()
+    }
+
+    #[cfg(feature = "s3")]
+    #[laravel::test(app = crate::storage::application)]
+    async fn s3_writes_send_the_disk_or_requested_visibility_as_an_acl(_app: laravel::Application) {
+        use laravel::config::filesystems::Visibility;
+        let (_root, manager) = fixture();
+        let server = Server::start().await;
+        let DiskConfig::S3(config) = Driver::S3.config(&server.url, "bucket") else {
+            unreachable!("the S3 driver builds S3 disks");
+        };
+        let unset = manager.build(config.clone()).unwrap();
+        let public = manager.build(config.visibility(Visibility::Public)).unwrap();
+
+        unset.put("unset.txt", "a").await.unwrap();
+        unset.copy("unset.txt", "unset-copy.txt").await.unwrap();
+        public.put("public.txt", "a").await.unwrap();
+        public
+            .write_stream::<_, laravel::Error>(
+                "large.bin",
+                futures_util::stream::iter([Ok(Bytes::from(vec![b'a'; 8 * 1024 * 1024 + 1]))]),
+            )
+            .await
+            .unwrap();
+        public.copy("public.txt", "public-copy.txt").await.unwrap();
+        public.make_directory("folder").await.unwrap();
+        public
+            .with_visibility(Visibility::Private)
+            .put("hidden.txt", "a")
+            .await
+            .unwrap();
+        unset
+            .with_visibility(Visibility::Public)
+            .put("shown.txt", "a")
+            .await
+            .unwrap();
+        unset.set_visibility("unset.txt", Visibility::Public).await.unwrap();
+        public.set_visibility("public.txt", Visibility::Private).await.unwrap();
+        assert_eq!(unset.visibility("public").await.unwrap(), Visibility::Public);
+        assert_eq!(public.visibility("private").await.unwrap(), Visibility::Private);
+        assert!(unset.visibility("missing").await.unwrap_err().is::<NotFound>());
+
+        let recording = server.recording.lock().unwrap();
+        let acls: Vec<_> = recording
+            .acls
+            .iter()
+            .map(|(method, path, acl)| (method.as_str(), path.as_str(), acl.as_str()))
+            .collect();
+        assert_eq!(
+            acls,
+            [
+                ("PUT", "/bucket/public.txt", "public-read"),
+                ("POST", "/bucket/large.bin", "public-read"),
+                ("PUT", "/bucket/public-copy.txt", "public-read"),
+                ("PUT", "/bucket/folder/", "public-read"),
+                ("PUT", "/bucket/hidden.txt", "private"),
+                ("PUT", "/bucket/shown.txt", "public-read"),
+                ("PUT", "/bucket/unset.txt", "public-read"),
+                ("PUT", "/bucket/public.txt", "private"),
+            ]
+        );
+        assert!(
+            recording
+                .requests
+                .iter()
+                .any(|(method, uri, _)| *method == Method::PUT && uri.starts_with("/bucket/unset-copy.txt"))
+        );
+        assert!(
+            recording
+                .requests
+                .iter()
+                .any(|(method, uri, _)| *method == Method::PUT && uri.starts_with("/bucket/unset.txt?acl"))
+        );
+    }
+
+    #[laravel::test(app = crate::storage::application)]
+    async fn laravel_cloud_buckets_keep_their_bucket_wide_visibility(_app: laravel::Application) {
+        use laravel::config::filesystems::Visibility;
+        let (_root, manager) = fixture();
+        let server = Server::start().await;
+        let private = server.disk(&manager, Driver::LaravelCloud, "fls-private");
+        let public = manager
+            .build(
+                LaravelCloudDisk::new("fls-public", &server.url, "test", "test-secret")
+                    .public_url("https://fls-public.laravel.cloud"),
+            )
+            .unwrap();
+
+        private
+            .with_visibility(Visibility::Public)
+            .put("file", "a")
+            .await
+            .unwrap();
+        assert_eq!(private.visibility("file").await.unwrap(), Visibility::Private);
+        assert_eq!(public.visibility("file").await.unwrap(), Visibility::Public);
+        private.set_visibility("file", Visibility::Private).await.unwrap();
+        let error = private.set_visibility("file", Visibility::Public).await.unwrap_err();
+        assert!(error.to_string().contains("whole disk"), "{error}");
+        assert!(server.recording.lock().unwrap().acls.is_empty());
     }
 
     #[laravel::test(app = crate::storage::application)]

@@ -18,6 +18,7 @@ pub use self::error::{InvalidPath, NotFound, TooLarge};
 use self::local::{Fake, Local};
 pub use self::testing::{FakeDisk, fake};
 pub use self::web::{FileResponse, SignedRequest};
+pub use crate::config::filesystems::Visibility;
 use crate::{
     Result,
     config::filesystems::{DiskConfig, Filesystems},
@@ -177,7 +178,7 @@ impl StorageManager {
                 promotion: config.promotion,
             },
         };
-        Ok(Disk(Arc::new(backend)))
+        Ok(Disk(Arc::new(backend), None))
     }
 
     /// Replaces a disk with an empty local disk in a temporary directory, for tests. The directory
@@ -203,7 +204,7 @@ impl StorageManager {
             None => return Err(error::unknown_disk(name)),
         };
         let local = Local::fake(Fake::new(name)?, config);
-        let disk = Disk(Arc::new(Backend::Store(Store::Local(Arc::new(local)))));
+        let disk = Disk(Arc::new(Backend::Store(Store::Local(Arc::new(local)))), None);
         registry.disks.insert(name.into(), disk.clone());
         Ok(FakeDisk(disk))
     }
