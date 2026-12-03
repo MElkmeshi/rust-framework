@@ -759,15 +759,16 @@ fn compile_paths<B: BoundaryLayer>(
         let compiled = compile_route(route, middleware, serving);
 
         if paths.is_empty() {
-            root_fallback = Some(compiled);
+            root_fallback = Some(compiled.fallback(method_not_allowed));
         } else {
             for path in paths {
                 fallback = fallback.route(&path, compiled.clone());
             }
         }
     }
-    let fallback =
-        fallback.fallback_service(root_fallback.unwrap_or_else(|| axum::routing::get(not_found).fallback(not_found)));
+    let fallback = fallback
+        .method_not_allowed_fallback(method_not_allowed)
+        .fallback_service(root_fallback.unwrap_or_else(|| axum::routing::get(not_found).fallback(not_found)));
 
     let unmatched = serving.unmatched;
     let static_files = ServeDir::new(public_path)
@@ -788,14 +789,17 @@ fn compile_paths<B: BoundaryLayer>(
                 }
             }
         }))
-        // Axum adds Allow, and OPTIONS returns it with a successful response instead of a 405...
-        .method_not_allowed_fallback(|method: Method| async move {
-            if method == Method::OPTIONS {
-                StatusCode::OK.into_response()
-            } else {
-                abort(405).into_response()
-            }
-        })
+        .method_not_allowed_fallback(method_not_allowed)
+}
+
+/// Axum adds the `Allow` header, and `OPTIONS` returns it with a successful response instead of
+/// a `405`.
+async fn method_not_allowed(method: Method) -> axum::response::Response {
+    if method == Method::OPTIONS {
+        StatusCode::OK.into_response()
+    } else {
+        abort(405).into_response()
+    }
 }
 
 async fn not_found() -> Error {

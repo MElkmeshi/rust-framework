@@ -1264,6 +1264,42 @@ async fn fallback_routes_run_their_groups_middleware() {
     );
 }
 
+#[tokio::test]
+async fn fallbacks_only_handle_get_and_head_requests() {
+    let app = Application::configure()
+        .replace_env(Env::default())
+        .with_config(|config, _| configure(config, Driver::Memory))
+        .with_routing(|routing, _| {
+            routing
+                .web(|route: &mut Router| {
+                    route.fallback(|| async { "web fallback" });
+                })
+                .api(|route: &mut Router| {
+                    route.fallback(|| async { "api fallback" });
+                });
+        })
+        .create();
+
+    app.request(laravel::http::Method::HEAD, "/nowhere").await.assert_ok();
+    for uri in ["/nowhere", "/api/nowhere"] {
+        app.post(uri)
+            .header("sec-fetch-site", "cross-site")
+            .await
+            .assert_status(405)
+            .assert_header("allow", "GET,HEAD")
+            .assert_dont_see("fallback");
+        app.request(laravel::http::Method::DELETE, uri)
+            .header("accept", "application/json")
+            .await
+            .assert_status(405)
+            .assert_json(json!({ "message": "Method Not Allowed" }));
+        app.request(laravel::http::Method::OPTIONS, uri)
+            .await
+            .assert_ok()
+            .assert_header("allow", "GET,HEAD");
+    }
+}
+
 fn cookie_session_app(env: laravel::config::app::Environment) -> (Application, Arc<std::sync::Mutex<Vec<String>>>) {
     let reported = Arc::new(std::sync::Mutex::new(Vec::new()));
     let reports = Arc::clone(&reported);

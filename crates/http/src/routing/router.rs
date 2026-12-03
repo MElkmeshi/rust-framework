@@ -279,19 +279,20 @@ impl Router {
     /// In a group with a prefix, the fallback handles the URIs under that prefix, so a fallback in
     /// `src/routes/api.rs` handles `/api/...`. The longest matching prefix wins. A later fallback
     /// for the same domain and prefix replaces an earlier one, so the application's fallback takes
-    /// the place of a package's. A fallback accepts the same methods as [`any`](Self::any).
+    /// the place of a package's.
+    ///
+    /// Like Laravel's, a fallback handles only `GET` and `HEAD` requests. A request with another
+    /// method that matches no route gets a `405` with an `Allow: GET,HEAD` header, without running
+    /// the fallback's middleware.
     ///
     /// Like other routes, a fallback can add middleware or opt out of it. A fallback has no URL of
     /// its own, so [`url::route`](crate::url::route) doesn't link to it.
     ///
     /// ```
-    /// use laravel::http::middleware::PreventRequestForgery;
     /// use laravel::routing::Router;
     ///
     /// fn routes(route: &mut Router) {
-    ///     route
-    ///         .fallback(|| async { laravel::abort(404) })
-    ///         .without_middleware::<PreventRequestForgery>();
+    ///     route.fallback(|| async { laravel::abort(404) });
     /// }
     /// ```
     #[track_caller]
@@ -300,8 +301,12 @@ impl Router {
         H: Handler<T>,
         T: 'static,
     {
-        // Use explicit methods because route layers can't wrap Axum's method fallback...
-        let fallback = self.route(ANY, "{fallback}", handler, Target::Fallback(HandlerId::of_type::<H>()));
+        let fallback = self.route(
+            &[Method::GET],
+            "{fallback}",
+            handler,
+            Target::Fallback(HandlerId::of_type::<H>()),
+        );
         self.fallbacks.push_mut(fallback)
     }
 
