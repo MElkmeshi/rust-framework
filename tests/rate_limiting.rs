@@ -8,7 +8,7 @@ use laravel::config::cache::StoreConfig;
 use laravel::hash::PasswordHash;
 use laravel::http::middleware::Throttle;
 use laravel::http::{IntoResponse, Next, Request, Response, middleware};
-use laravel::rate_limit::{self, Limit, TooManyAttempts};
+use laravel::rate_limit::{self, Limit, TooManyAttempts, window};
 use laravel::testing::TestResponse;
 use laravel::testing::prelude::*;
 use laravel::time::{Timestamp, ToSpan};
@@ -650,6 +650,133 @@ async fn a_throttle_in_global_middleware_counts_every_request() {
         .assert_status(429)
         .assert_header("x-ratelimit-limit", "2");
     app.get("/missing").await.assert_status(429);
+}
+
+#[tokio::test]
+async fn a_fixed_window_counts_hits_under_the_keys_php_laravel_uses() -> laravel::Result<()> {
+    let app = app();
+    let start = "2026-10-28T12:00:00Z".parse::<Timestamp>().unwrap().as_second();
+
+    app.scope(async || {
+        assert_eq!(window::hit("login:taylor", 60.seconds()).await?, 1);
+        assert_eq!(window::hit("login:taylor", 60.seconds()).await?, 2);
+        assert_eq!(window::hit("login:taylor", 60.seconds()).await?, 3);
+
+        assert_eq!(window::attempts("login:taylor").await?, 3);
+        assert_eq!(window::remaining("login:taylor", 5).await?, 2);
+        assert_eq!(window::remaining("login:taylor", 2).await?, 0);
+        assert_eq!(laravel::cache::get::<i64>("login:taylor").await?, Some(3));
+        assert_eq!(
+            laravel::cache::get::<i64>("login:taylor:timer").await?,
+            Some(start + 60)
+        );
+        assert_eq!(window::available_in("login:taylor").await?.as_secs(), 60);
+        assert!(rate_limit::check("login:taylor", Limit::per_minute(1)).await?.is_ok());
+        Ok::<_, laravel::Error>(())
+    })
+    .await?;
+
+    app.travel(20.seconds());
+    app.scope(async || {
+        assert_eq!(window::available_in("login:taylor").await?.as_secs(), 40);
+        assert_eq!(window::hit("login:taylor", 60.seconds()).await?, 4);
+        assert_eq!(
+            laravel::cache::get::<i64>("login:taylor:timer").await?,
+            Some(start + 60)
+        );
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
+async fn a_fixed_window_has_too_many_attempts_until_it_ends() -> laravel::Result<()> {
+    let app = app();
+
+    app.scope(async || {
+        for _ in 0..3 {
+            window::hit("two-factor:1", 60.seconds()).await?;
+        }
+        assert!(window::too_many_attempts("two-factor:1", 3).await?);
+        assert!(!window::too_many_attempts("two-factor:1", 4).await?);
+        assert!(!window::too_many_attempts("two-factor:2", 3).await?);
+        Ok::<_, laravel::Error>(())
+    })
+    .await?;
+
+    app.travel(59.seconds());
+    app.scope(async || {
+        assert!(window::too_many_attempts("two-factor:1", 3).await?);
+        Ok::<_, laravel::Error>(())
+    })
+    .await?;
+
+    app.travel(1.second());
+    app.scope(async || {
+        assert!(!window::too_many_attempts("two-factor:1", 3).await?);
+        assert_eq!(window::attempts("two-factor:1").await?, 0);
+        assert_eq!(window::available_in("two-factor:1").await?.as_secs(), 0);
+        assert_eq!(window::hit("two-factor:1", 60.seconds()).await?, 1);
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
+async fn a_fixed_window_reads_and_clears_the_counts_php_laravel_wrote() -> laravel::Result<()> {
+    let app = app();
+    let start = "2026-10-28T12:00:00Z".parse::<Timestamp>().unwrap().as_second();
+
+    app.scope(async || {
+        laravel::cache::put("login:taylor", 5, 60.seconds()).await?;
+        laravel::cache::put("login:taylor:timer", start + 30, 60.seconds()).await?;
+
+        assert!(window::too_many_attempts("login:taylor", 5).await?);
+        assert_eq!(window::available_in("login:taylor").await?.as_secs(), 30);
+        assert_eq!(window::hit("login:taylor", 60.seconds()).await?, 6);
+
+        window::clear("login:taylor").await?;
+        assert_eq!(window::attempts("login:taylor").await?, 0);
+        assert!(!laravel::cache::has("login:taylor:timer").await?);
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
+async fn a_fixed_window_count_without_a_timer_is_reset_when_checked() -> laravel::Result<()> {
+    let app = app();
+
+    app.scope(async || {
+        laravel::cache::put("login:taylor", 5, 60.seconds()).await?;
+
+        assert!(!window::too_many_attempts("login:taylor", 5).await?);
+        assert_eq!(window::attempts("login:taylor").await?, 0);
+
+        laravel::cache::put("login:taylor", 2, 60.seconds()).await?;
+        window::reset_attempts("login:taylor").await?;
+        assert_eq!(window::attempts("login:taylor").await?, 0);
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
+async fn a_fixed_window_cleans_its_keys_as_php_laravel_does() -> laravel::Result<()> {
+    let app = app();
+
+    app.scope(async || {
+        window::hit("login:Zoë&Co<'é'>", 60.seconds()).await?;
+
+        assert_eq!(
+            laravel::cache::get::<i64>("login:ZoeaCol&#039;e&#039;g").await?,
+            Some(1)
+        );
+        assert!(laravel::cache::has("login:ZoeaCol&#039;e&#039;g:timer").await?);
+        assert_eq!(window::attempts("login:Zoë&Co<'é'>").await?, 1);
+        Ok(())
+    })
+    .await
 }
 
 #[test]

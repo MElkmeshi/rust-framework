@@ -1,5 +1,7 @@
 //! The implementation of `laravel::rate_limit`. The `laravel-rust` package documents this module.
 
+pub mod window;
+
 use std::time::{Duration, UNIX_EPOCH};
 
 use http::{HeaderMap, HeaderValue};

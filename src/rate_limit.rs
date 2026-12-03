@@ -27,6 +27,11 @@
 //!
 //! Limits need a store that can [compare and swap](crate::cache::Store::compare_and_swap), as
 //! the memory, database, and Redis stores can.
+//!
+//! To count attempts in fixed windows under the cache keys PHP Laravel's `RateLimiter` uses, such
+//! as to share counts with a PHP application on the same cache, use [`window`].
+
+pub mod window;
 
 #[doc(inline)]
 pub use laravel_cache::rate_limit::{Limit, Quota, TooManyAttempts, attempt, check, clear, hit};

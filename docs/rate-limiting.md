@@ -11,6 +11,7 @@
 - [Limiting your own code](#limiting-your-own-code)
     - [Counting only some attempts](#counting-only-some-attempts)
     - [Outside a request](#outside-a-request)
+    - [Fixed windows](#fixed-windows)
 - [Testing](#testing)
 
 <a name="introduction"></a>
@@ -312,6 +313,34 @@ async fn handle(self, attempt: &Attempt) -> laravel::Result<()> {
     Ok(())
 }
 ```
+
+<a name="fixed-windows"></a>
+### Fixed windows
+
+PHP Laravel's `RateLimiter` counts attempts in fixed windows: the first hit for a key starts a window of a given number of seconds, and the count resets when the window ends. Code ported from PHP that relies on those counts, such as a two-factor challenge that allows 5 codes a minute, can use the functions in `laravel::rate_limit::window`, which match the `RateLimiter` methods of the same name:
+
+```rust
+use laravel::rate_limit::window;
+use laravel::time::ToSpan;
+
+let key = format!("two-factor:{}", user.id);
+
+if window::too_many_attempts(&key, 5).await? {
+    let seconds = window::available_in(&key).await?.as_secs();
+
+    // Ask the user to wait...
+}
+
+if code_is_valid {
+    window::clear(&key).await?;
+} else {
+    window::hit(&key, 60.seconds()).await?;
+}
+```
+
+`hit` returns the number of attempts in the key's window, `attempts` and `remaining` read the count, `reset_attempts` forgets the count but keeps the window, and `clear` forgets both.
+
+These counts live in the default cache store under the keys PHP Laravel uses: the key itself holds the count, and `<key>:timer` holds the Unix time at which the window ends. Keys are cleaned the way Laravel cleans them, so `é` becomes `e`. When your application shares a cache store and its prefix with a PHP Laravel application, both count the same attempts. Unlike `attempt`, a fixed window lets a key use all of its attempts at the end of one window and again at the start of the next.
 
 <a name="testing"></a>
 ## Testing
