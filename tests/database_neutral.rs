@@ -36,6 +36,7 @@ async fn primitive_and_transaction_contract(connection: AnyConnection) -> larave
     row_mapping_contract(&connection).await?;
     temporal_and_decimal_contract(&connection).await?;
     decimal_zero_scale_contract(&connection).await?;
+    decimal_text_contract(&connection).await?;
     json_and_identifier_contract(&connection).await?;
     unsigned_contract(&connection).await?;
     insert_returning_contract(&connection).await?;
@@ -1457,6 +1458,79 @@ async fn decimal_zero_scale_contract(connection: &AnyConnection) -> laravel::Res
         assert_eq!(difference.map(|value| value.to_string()).as_deref(), Some("0.00"));
     }
 
+    Ok(())
+}
+
+async fn decimal_text_contract(connection: &AnyConnection) -> laravel::Result<()> {
+    let decimal_type = match connection.driver() {
+        Driver::Postgres => "NUMERIC(10,2)",
+        Driver::MySql | Driver::MariaDb => "DECIMAL(10,2)",
+        Driver::Sqlite => "TEXT",
+    };
+    connection
+        .query(db::sqlx::AssertSqlSafe(format!(
+            "CREATE TEMPORARY TABLE neutral_decimal_texts (id INTEGER PRIMARY KEY, amount {decimal_type}, optional_amount {decimal_type})"
+        )))
+        .statement()
+        .await?;
+    connection
+        .query(
+            "INSERT INTO neutral_decimal_texts VALUES (1, '10.50', NULL), (2, '-0.05', '3.00'), (3, '0.00', '1234.50')",
+        )
+        .insert()
+        .await?;
+    let row = connection
+        .query("SELECT amount, optional_amount FROM neutral_decimal_texts WHERE id = 1")
+        .select_one()
+        .await?
+        .unwrap();
+    assert_eq!(row.try_get::<String>("amount")?, "10.50");
+    assert_eq!(row.try_get::<Option<String>>("amount")?, Some("10.50".to_string()));
+    assert_eq!(row.try_get::<Option<String>>("optional_amount")?, None);
+    assert!(row.try_get::<String>("optional_amount").is_err());
+    assert!(row.try_get::<f64>("amount").is_err());
+    assert!(row.try_get::<Option<f64>>("amount").is_err());
+    #[derive(db::FromRow)]
+    struct Balance {
+        amount: String,
+        optional_amount: Option<String>,
+    }
+    let balances = connection
+        .query("SELECT amount, optional_amount FROM neutral_decimal_texts ORDER BY id")
+        .select_as::<Balance>()
+        .await?;
+    assert_eq!(
+        balances
+            .iter()
+            .map(|balance| (balance.amount.as_str(), balance.optional_amount.as_deref()))
+            .collect::<Vec<_>>(),
+        [("10.50", None), ("-0.05", Some("3.00")), ("0.00", Some("1234.50"))]
+    );
+    if connection.driver() != Driver::Sqlite {
+        let row = connection
+            .query("SELECT amount * 2 AS doubled, SUM(amount) OVER () AS total FROM neutral_decimal_texts WHERE id = 1")
+            .select_one()
+            .await?
+            .unwrap();
+        assert_eq!(row.try_get::<String>("doubled")?, "21.00");
+        assert_eq!(row.try_get::<String>("total")?, "10.50");
+        assert!(row.try_get::<f64>("doubled").is_err());
+        assert_eq!(
+            connection
+                .query("SELECT SUM(amount) FROM neutral_decimal_texts")
+                .scalar::<String>()
+                .await?,
+            Some("10.45".to_string())
+        );
+        assert!(
+            connection
+                .query("SELECT SUM(amount) FROM neutral_decimal_texts")
+                .scalar::<f64>()
+                .await
+                .is_err()
+        );
+    }
+    connection.query("DROP TABLE neutral_decimal_texts").statement().await?;
     Ok(())
 }
 

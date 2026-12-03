@@ -624,6 +624,8 @@ let total: Decimal = order.try_get("total")?;
 
 `Decimal` maps to `NUMERIC` on PostgreSQL, `DECIMAL` on MySQL, and `NUMERIC` or text on SQLite. Parse decimals from strings rather than floats so they preserve every digit. Because SQLite has no native exact decimal type and stores fractional `NUMERIC` values as floating-point numbers (roughly 15 digits of precision), store higher-precision decimals in a text column on SQLite.
 
+A decimal column also reads as a `String` holding its exact text with the column's scale, such as `"10.50"`, as Laravel receives it from PDO. On SQLite, that text is what the column stores, so keep decimals you read this way in a text column. A decimal never reads as `f64`, so it can't be rounded by accident.
+
 <a name="scalars-streaming-and-multiple-results"></a>
 ### Streaming results
 

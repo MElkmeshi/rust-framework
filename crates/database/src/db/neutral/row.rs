@@ -456,15 +456,21 @@ macro_rules! native {
 
 native!(bool, f32, Vec<u8>);
 
-/// A PostgreSQL `uuid` reads as text too, as MySQL and SQLite store it.
+/// A PostgreSQL `uuid` reads as text too, as MySQL and SQLite store it. A `DECIMAL` or `NUMERIC`
+/// reads as its exact text with the column's scale, such as `10.50`, as PDO returns it to Laravel.
 impl Decode for String {
     fn decode(row: &AnyRow, index: usize) -> Result<Self> {
         match row {
             #[cfg(feature = "database-postgres")]
             AnyRow::Postgres(native_row) => match native_row.try_get_raw(index)?.type_info().name() {
                 "UUID" => Ok(Uuid::decode(row, index)?.to_string()),
+                "NUMERIC" => Ok(Decimal::decode(row, index)?.into_bigdecimal().to_plain_string()),
                 _ => native_row.try_get(index).map_err(native),
             },
+            #[cfg(feature = "database-mysql")]
+            AnyRow::MySql(row) if row.try_get_raw(index)?.type_info().name() == "DECIMAL" => {
+                row.try_get_unchecked(index).map_err(native)
+            }
             #[cfg(feature = "database-mysql")]
             AnyRow::MySql(row) => row.try_get(index).map_err(native),
             #[cfg(feature = "database-sqlite")]
