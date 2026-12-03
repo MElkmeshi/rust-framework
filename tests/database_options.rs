@@ -435,3 +435,106 @@ async fn mysql_replicas_and_writer_follow_the_environment() -> laravel::Result<(
     let url = std::env::var("LARAVEL_TEST_MYSQL_URL")?;
     replicas_and_writer_follow_the_environment(&url, "information_schema", "SELECT DATABASE()").await
 }
+
+#[tokio::test]
+async fn a_session_timezone_is_refused_on_drivers_other_than_mysql() -> laravel::Result<()> {
+    let config = ConnectionConfig::new("sqlite::memory:").timezone("+02:00");
+    let error = match manager().connect(config) {
+        Ok(connection) => connection.query("SELECT 1").scalar::<i64>().await.unwrap_err(),
+        Err(error) => error,
+    };
+    assert!(
+        error
+            .to_string()
+            .contains("`timezone` applies only to MySQL and MariaDB"),
+        "{error}"
+    );
+    Ok(())
+}
+
+#[cfg(feature = "database-mysql")]
+#[tokio::test]
+async fn a_session_timezone_with_a_quote_is_refused() -> laravel::Result<()> {
+    let config = ConnectionConfig::new("mysql://app@127.0.0.1:1/app").timezone("+00:00'; DROP TABLE users; --");
+    let error = match manager().connect(config) {
+        Ok(connection) => connection.query("SELECT 1").scalar::<i64>().await.unwrap_err(),
+        Err(error) => error,
+    };
+    assert!(error.to_string().contains("isn't a valid time zone"), "{error}");
+    Ok(())
+}
+
+#[cfg(feature = "database-mysql")]
+#[tokio::test]
+#[ignore = "requires LARAVEL_TEST_MYSQL_URL pointing to a disposable database"]
+async fn mysql_sessions_use_the_configured_timezone_or_keep_the_server_s() -> laravel::Result<()> {
+    let url = crate::support::mysql_or_mariadb_url().await?;
+    let zones = async |config: ConnectionConfig| -> laravel::Result<(String, String)> {
+        let connection = manager().connect(config)?;
+        let row = connection
+            .query("SELECT @@session.time_zone AS session, @@global.time_zone AS server")
+            .select_one()
+            .await?
+            .expect("a row");
+        let zones = (row.try_get("session")?, row.try_get("server")?);
+        connection.close().await;
+        Ok(zones)
+    };
+
+    let (session, _) = zones(ConnectionConfig::new(url.clone())).await?;
+    assert_eq!(session, "+00:00", "SQLx's UTC session stays the default");
+
+    let (session, server) = zones(ConnectionConfig::new(url.clone()).server_timezone()).await?;
+    assert_eq!(
+        session, server,
+        "the server's time zone is kept, as Laravel does without a timezone"
+    );
+
+    let (session, _) = zones(ConnectionConfig::new(url.clone()).timezone("+02:00")).await?;
+    assert_eq!(session, "+02:00");
+
+    let separator = if url.contains('?') { '&' } else { '?' };
+    let (session, _) = zones(ConnectionConfig::new(format!("{url}{separator}timezone=%2B03:00"))).await?;
+    assert_eq!(session, "+03:00", "without a configured timezone, the URL's applies");
+
+    let (session, _) =
+        zones(ConnectionConfig::new(format!("{url}{separator}timezone=%2B03:00")).timezone("+04:00")).await?;
+    assert_eq!(session, "+04:00", "the configured timezone replaces the URL's");
+    Ok(())
+}
+
+#[cfg(feature = "database-mysql")]
+#[tokio::test]
+#[ignore = "requires LARAVEL_TEST_MYSQL_URL pointing to a disposable database"]
+async fn mysql_timestamps_read_back_the_wall_clock_written_in_the_same_timezone() -> laravel::Result<()> {
+    use laravel::time::Timestamp;
+
+    let url = crate::support::mysql_or_mariadb_url().await?;
+    let config = crate::support::fresh_database(&url, "laravel_session_timezone").await?;
+    let shared = manager().connect(config.clone().timezone("+02:00"))?;
+    shared
+        .query("CREATE TABLE events (happened_at TIMESTAMP NULL)")
+        .statement()
+        .await?;
+    shared
+        .query("INSERT INTO events (happened_at) VALUES ('2024-01-01 10:00:00')")
+        .statement()
+        .await?;
+
+    let read = shared
+        .query("SELECT happened_at FROM events")
+        .scalar::<Timestamp>()
+        .await?;
+    assert_eq!(read, Some("2024-01-01T10:00:00Z".parse()?));
+
+    let utc = manager().connect(config)?;
+    let read = utc
+        .query("SELECT happened_at FROM events")
+        .scalar::<Timestamp>()
+        .await?;
+    assert_eq!(read, Some("2024-01-01T08:00:00Z".parse()?));
+
+    shared.close().await;
+    utc.close().await;
+    Ok(())
+}

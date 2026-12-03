@@ -633,7 +633,7 @@ fn lazy_pools<DB: Backend>(entry: &Entry, endpoint: Option<&Endpoint>, mode: &Mo
     targets
         .into_iter()
         .map(|(source, host)| {
-            let options = DB::options(&source, &entry.base_path, host)?;
+            let options = DB::with_timezone(DB::options(&source, &entry.base_path, host)?, config.timezone.as_ref())?;
             let statements = Arc::new(config.init_sql.clone());
             let pool = match mode {
                 Mode::Configured => PoolOptions::<DB>::new()

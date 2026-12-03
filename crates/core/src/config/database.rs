@@ -211,6 +211,11 @@ pub struct ConnectionConfig {
     /// Whether reads use the writer after the current request, command, or scope has written. A
     /// read that runs concurrently with a write may still use a reader, so await the write first.
     pub sticky: bool,
+    /// The time zone of each MySQL or MariaDB session. The default, `None`, leaves it to the
+    /// source: a URL's `timezone` parameter or the typed options' `timezone`, and otherwise
+    /// `SQLx`'s `+00:00`. Set it with [`timezone`](Self::timezone) or
+    /// [`server_timezone`](Self::server_timezone). PostgreSQL and SQLite connections refuse it.
+    pub timezone: Option<SessionTimezone>,
 }
 
 impl ConnectionConfig {
@@ -307,6 +312,7 @@ impl ConnectionConfig {
             write: None,
             read: None,
             sticky: false,
+            timezone: None,
         }
     }
 
@@ -439,6 +445,59 @@ impl ConnectionConfig {
 
         self
     }
+
+    /// Sets the time zone of each MySQL or MariaDB session, such as `+02:00` or
+    /// `Europe/Berlin`, as Laravel's `timezone` connection option does. MySQL converts
+    /// `TIMESTAMP` columns from and to this zone, and `NOW()` and `CURRENT_TIMESTAMP` use it.
+    ///
+    /// Laravel reads a date-time without an offset as UTC, so the default `+00:00` reads
+    /// `TIMESTAMP` columns as the instants they hold. Choose another zone only to read the same
+    /// wall clock as another application that writes in that zone.
+    ///
+    /// ```
+    /// use laravel::config::database::{ConnectionConfig, SessionTimezone};
+    ///
+    /// let connection = ConnectionConfig::new("mysql://app@10.0.0.5/legacy").timezone("+02:00");
+    ///
+    /// assert_eq!(connection.timezone, Some(SessionTimezone::Zone("+02:00".into())));
+    /// ```
+    #[must_use]
+    pub fn timezone(mut self, zone: impl Into<String>) -> Self {
+        self.timezone = Some(SessionTimezone::Zone(zone.into()));
+
+        self
+    }
+
+    /// Keeps the MySQL or MariaDB server's own time zone in each session, as Laravel does when a
+    /// connection has no `timezone`, instead of `SQLx`'s `+00:00`.
+    ///
+    /// Use it when another application that leaves the server's zone, such as a PHP Laravel
+    /// application without a `timezone` option, shares the database, so both read the same
+    /// `TIMESTAMP` values. Laravel still reads those values as UTC.
+    ///
+    /// ```
+    /// use laravel::config::database::{ConnectionConfig, SessionTimezone};
+    ///
+    /// let connection = ConnectionConfig::new("mysql://app@10.0.0.5/legacy").server_timezone();
+    ///
+    /// assert_eq!(connection.timezone, Some(SessionTimezone::Server));
+    /// ```
+    #[must_use]
+    pub fn server_timezone(mut self) -> Self {
+        self.timezone = Some(SessionTimezone::Server);
+
+        self
+    }
+}
+
+/// The time zone a MySQL or MariaDB session uses, which
+/// [`ConnectionConfig::timezone`] holds.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SessionTimezone {
+    /// The server's own time zone: the connection doesn't set `time_zone`.
+    Server,
+    /// A time zone that MySQL accepts for `time_zone`, such as `+02:00` or `Europe/Berlin`.
+    Zone(String),
 }
 
 impl fmt::Debug for ConnectionConfig {
@@ -454,6 +513,7 @@ impl fmt::Debug for ConnectionConfig {
             .field("write", &self.write)
             .field("read", &self.read)
             .field("sticky", &self.sticky)
+            .field("timezone", &self.timezone)
             .finish()
     }
 }

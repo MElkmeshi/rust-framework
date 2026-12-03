@@ -3,7 +3,7 @@ use std::path::Path;
 use sqlx::Database;
 
 use super::Driver;
-use crate::config::database::Source;
+use crate::config::database::{SessionTimezone, Source};
 use crate::{Error, Result};
 
 /// A `SQLx` backend that [`Connection`](super::Connection) supports: `sqlx::Postgres`,
@@ -36,6 +36,19 @@ pub trait Backend:
         base_path: &Path,
         host: Option<&str>,
     ) -> Result<<Self::Connection as sqlx::Connection>::Options>;
+    #[doc(hidden)]
+    fn with_timezone(
+        options: <Self::Connection as sqlx::Connection>::Options,
+        timezone: Option<&SessionTimezone>,
+    ) -> Result<<Self::Connection as sqlx::Connection>::Options> {
+        match timezone {
+            None => Ok(options),
+            Some(_) => Err(crate::error::fail(format!(
+                "database `timezone` applies only to MySQL and MariaDB, not {}",
+                Self::NAME
+            ))),
+        }
+    }
     #[doc(hidden)]
     fn rows_affected(result: &Self::QueryResult) -> u64;
     #[doc(hidden)]
@@ -267,6 +280,21 @@ impl Backend for sqlx::MySql {
         Ok(match host_and_port(address)? {
             (host, Some(port)) => options.host(host).port(port),
             (host, None) => options.host(host),
+        })
+    }
+    fn with_timezone(
+        options: sqlx::mysql::MySqlConnectOptions,
+        timezone: Option<&SessionTimezone>,
+    ) -> Result<sqlx::mysql::MySqlConnectOptions> {
+        Ok(match timezone {
+            None => options,
+            Some(SessionTimezone::Server) => options.timezone(None),
+            Some(SessionTimezone::Zone(zone)) if zone.is_empty() || zone.contains(['\'', '\\']) => {
+                return Err(crate::error::fail(format!(
+                    "database `timezone` `{zone}` isn't a valid time zone"
+                )));
+            }
+            Some(SessionTimezone::Zone(zone)) => options.timezone(Some(zone.clone())),
         })
     }
     fn rows_affected(result: &Self::QueryResult) -> u64 {

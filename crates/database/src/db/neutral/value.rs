@@ -18,9 +18,11 @@ use crate::numeric::Decimal;
 /// parameters with `{...values}`.
 ///
 /// Dates and times keep their instant, not the timezone they were shown in. A value stored without
-/// a timezone is a UTC time, because `SQLx` runs connections in UTC, so keep MySQL's session
-/// `time_zone` at `+00:00`. PostgreSQL and MySQL keep times to the microsecond, and SQLite's text
-/// format keeps nanoseconds.
+/// a timezone is read as a UTC time. MySQL converts `TIMESTAMP` columns to and from the session's
+/// `time_zone`, which is `+00:00` unless the connection sets another
+/// [`timezone`](crate::config::database::ConnectionConfig::timezone), so in another zone a
+/// `Timestamp` reads and writes that zone's wall clock as UTC. PostgreSQL and MySQL keep times to
+/// the microsecond, and SQLite's text format keeps nanoseconds.
 ///
 /// ```
 /// use laravel::db::Value;

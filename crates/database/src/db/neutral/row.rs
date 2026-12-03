@@ -619,7 +619,8 @@ temporal!(
     temporal::sqlite::decode_time
 );
 // A date and time column with a time zone and one without both decode into `DateTime` and
-// `Timestamp`. SQLx runs every connection in UTC, so a value without a time zone is a UTC time.
+// `Timestamp`. A value without a time zone is read as UTC: SQLx runs PostgreSQL sessions in UTC, and
+// MySQL sessions in UTC unless the connection sets another `timezone`.
 temporal!(
     DateTime,
     time::PrimitiveDateTime,

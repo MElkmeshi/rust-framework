@@ -6,6 +6,7 @@
     - [SQLite](#sqlite)
     - [Defining more connections](#defining-more-connections)
     - [Time precision](#time-precision)
+    - [MySQL session time zone](#mysql-session-time-zone)
     - [Driver options](#typed-options-and-session-policy)
 - [Running queries](#raw-queries)
     - [Running a select query](#running-a-select-query)
@@ -146,6 +147,27 @@ When customizing a column with `.precision(n)` in a migration, give it at least 
 
 > [!NOTE]
 > If you change `DB_TIME_PRECISION` in an application that has already run migrations, write a new migration to update your existing time columns with `.precision(n).change()`.
+
+<a name="mysql-session-time-zone"></a>
+### MySQL session time zone
+
+MySQL stores `TIMESTAMP` columns in UTC and converts them from and to each session's `time_zone` as they're written and read. `NOW()` and `CURRENT_TIMESTAMP` return times in that zone too. Laravel runs every MySQL and MariaDB session at `+00:00`, and reads a date-time without an offset as UTC, so a `Timestamp` read from a `TIMESTAMP` column is the instant the column holds.
+
+PHP Laravel only sets the session's zone when the connection has a `timezone` option, and otherwise keeps the server's. When a PHP application shares the database and the server's zone isn't UTC, the two read different wall clocks from the same `TIMESTAMP` value. On a server at `+02:00`, a PHP application writes `2024-01-01 10:00:00` and reads it back as written, while Laravel for Rust reads `2024-01-01T08:00:00Z`. To read and write the same wall clock as the PHP application, give the connection the same zone. Call `server_timezone` to keep the server's zone, as PHP Laravel does without a `timezone` option, or `timezone` to use the same zone as the PHP connection's `timezone` option:
+
+```rust
+database.add_connection(
+    "legacy",
+    ConnectionConfig::new("mysql://app@10.0.0.5/legacy").server_timezone(),
+);
+
+database.add_connection(
+    "billing",
+    ConnectionConfig::new("mysql://app@10.0.0.6/billing").timezone("+02:00"),
+);
+```
+
+Laravel still reads values without an offset as UTC in either case, so a `Timestamp` holds the session's wall clock with a UTC label, just as PHP Laravel reads it in an application whose `app.timezone` is `UTC`. Keep the default `+00:00` unless another application shares the database. A URL's `timezone` parameter, such as `?timezone=%2B02:00`, also sets the session's zone, and the connection's `timezone` replaces it. `DATETIME` columns hold the wall clock they're given in any zone. PostgreSQL and SQLite connections don't accept a `timezone`, because PostgreSQL's `TIMESTAMPTZ` values carry their offset.
 
 <a name="typed-options-and-session-policy"></a>
 ### Driver options
@@ -591,7 +613,7 @@ let paid_at: Option<Timestamp> = order.try_get("paid_at")?;
 | `time::civil::DateTime` | A date and time, without a timezone | `TIMESTAMP` | `DATETIME` | Text |
 | `time::Timestamp` | An instant | `TIMESTAMPTZ` or `TIMESTAMP` | `TIMESTAMP` or `DATETIME` | Text |
 
-Laravel stores times in UTC, so a `Timestamp` field reads the schema builder's `timestamps()` columns on every database, even though some of those columns have no timezone.
+Laravel stores times in UTC, so a `Timestamp` field reads the schema builder's `timestamps()` columns on every database, even though some of those columns have no timezone. A MySQL connection with another [session time zone](#mysql-session-time-zone) reads that zone's wall clock as UTC.
 
 <a name="decimals"></a>
 ### Decimals
