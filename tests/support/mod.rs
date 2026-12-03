@@ -358,6 +358,41 @@ pub mod queue {
         }
     }
 
+    /// Laravel's `jobs` and `failed_jobs` tables, as its migrations create them.
+    pub fn create_laravel_tables(driver: Driver) -> [&'static str; 2] {
+        match driver {
+            Driver::Postgres => [
+                "create table \"jobs\" (\"id\" bigserial not null primary key, \"queue\" varchar(255) not null, \
+                 \"payload\" text not null, \"attempts\" smallint not null, \"reserved_at\" integer null, \
+                 \"available_at\" integer not null, \"created_at\" integer not null)",
+                "create table \"failed_jobs\" (\"id\" bigserial not null primary key, \"uuid\" varchar(255) not null \
+                 unique, \"connection\" varchar(255) not null, \"queue\" varchar(255) not null, \"payload\" text not null, \
+                 \"exception\" text not null, \"failed_at\" timestamp(0) without time zone not null default CURRENT_TIMESTAMP)",
+            ],
+            Driver::MySql | Driver::MariaDb => [
+                "create table `jobs` (`id` bigint unsigned not null auto_increment primary key, \
+                 `queue` varchar(255) not null, `payload` longtext not null, `attempts` smallint unsigned not null, \
+                 `reserved_at` int unsigned null, `available_at` int unsigned not null, \
+                 `created_at` int unsigned not null, index `jobs_queue_index`(`queue`)) \
+                 default character set utf8mb4 collate 'utf8mb4_unicode_ci'",
+                "create table `failed_jobs` (`id` bigint unsigned not null auto_increment primary key, \
+                 `uuid` varchar(255) not null, `connection` varchar(255) not null, `queue` varchar(255) not null, \
+                 `payload` longtext not null, `exception` longtext not null, \
+                 `failed_at` timestamp not null default CURRENT_TIMESTAMP, unique `failed_jobs_uuid_unique`(`uuid`), \
+                 index `failed_jobs_connection_queue_failed_at_index`(`connection`, `queue`, `failed_at`)) \
+                 default character set utf8mb4 collate 'utf8mb4_unicode_ci'",
+            ],
+            _ => [
+                "create table \"jobs\" (\"id\" integer primary key autoincrement not null, \"queue\" varchar not null, \
+                 \"payload\" text not null, \"attempts\" integer not null, \"reserved_at\" integer, \
+                 \"available_at\" integer not null, \"created_at\" integer not null)",
+                "create table \"failed_jobs\" (\"id\" integer primary key autoincrement not null, \"uuid\" varchar not null, \
+                 \"connection\" varchar not null, \"queue\" varchar not null, \"payload\" text not null, \
+                 \"exception\" text not null, \"failed_at\" datetime not null default CURRENT_TIMESTAMP)",
+            ],
+        }
+    }
+
     pub fn create_failed_table(driver: Driver) -> &'static str {
         match driver {
             Driver::Postgres => {

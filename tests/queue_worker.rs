@@ -16,6 +16,7 @@ use serde_json::json;
 
 use crate::queue::Records;
 use crate::queue::database::{create_failed_table, create_table};
+use crate::support::queue::create_laravel_tables;
 
 #[derive(Queueable)]
 struct Flaky {
@@ -544,6 +545,11 @@ async fn sizes(app: &Application) -> QueueSizes {
 }
 
 async fn sizes_contract(app: &Application) {
+    sizes_contract_with(app, sql_at).await;
+}
+
+/// The sizes contract, writing times into the table with `at`.
+async fn sizes_contract_with(app: &Application, at: fn(i64) -> String) {
     dispatch(app, Note("now".into())).await;
     app.scope(async || Note("later".into()).dispatch().delay(30.seconds()).await)
         .await
@@ -554,7 +560,7 @@ async fn sizes_contract(app: &Application) {
         app,
         &format!(
             "UPDATE jobs SET attempts = 1, reserved_at = {} WHERE payload LIKE '%running%'",
-            sql_at(NOW)
+            at(NOW)
         ),
     )
     .await;
@@ -562,7 +568,7 @@ async fn sizes_contract(app: &Application) {
         app,
         &format!(
             "UPDATE jobs SET attempts = 1, reserved_at = {} WHERE payload LIKE '%abandoned%'",
-            sql_at(NOW - 120)
+            at(NOW - 120)
         ),
     )
     .await;
@@ -586,6 +592,94 @@ async fn sizes_contract(app: &Application) {
     statement(app, "DELETE FROM jobs").await;
     app.travel_to(Timestamp::from_second(NOW).unwrap());
     assert_eq!(sizes(app).await, QueueSizes::default());
+}
+
+/// An application whose `jobs` and `failed_jobs` tables are the ones Laravel's migrations create.
+async fn laravel_application(url: impl Into<String>) -> Application {
+    let app = application(url).await;
+    app.scope(async || {
+        let connection = db::default_connection()?;
+        for table in ["jobs", "failed_jobs"] {
+            connection
+                .query(db::sqlx::AssertSqlSafe(format!("DROP TABLE IF EXISTS {table}")))
+                .statement()
+                .await?;
+        }
+        for create in create_laravel_tables(connection.driver()) {
+            connection.query(create).statement().await?;
+        }
+
+        Ok::<_, laravel::Error>(())
+    })
+    .await
+    .unwrap();
+
+    app
+}
+
+async fn laravel_tables_contract(app: &Application) {
+    sizes_contract_with(app, |seconds| seconds.to_string()).await;
+
+    dispatch(app, Note("done".into())).await;
+    let flaky = dispatch(app, Flaky { id: 1, failures: 9 }).await;
+    statement(app, "UPDATE jobs SET attempts = 2 WHERE payload LIKE '%Flaky%'").await;
+    let times: Vec<(i64, i64)> = app
+        .scope(async || {
+            db::default_connection()?
+                .query("SELECT available_at, created_at FROM jobs ORDER BY id")
+                .select_as()
+                .await
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        times,
+        [(NOW, NOW), (NOW, NOW)],
+        "Laravel's jobs table holds Unix seconds"
+    );
+
+    work(app, "").await.assert_successful();
+    assert!(records(app).await.contains(&"done".to_owned()));
+    let failures: Vec<(String, String, String, String)> = app
+        .scope(async || {
+            db::default_connection()?
+                .query("SELECT uuid, connection, queue, exception FROM failed_jobs ORDER BY id")
+                .select_as()
+                .await
+        })
+        .await
+        .unwrap();
+    assert_eq!(failures.len(), 1, "{failures:?}");
+    assert_eq!(
+        (failures[0].0.as_str(), failures[0].1.as_str(), failures[0].2.as_str()),
+        (flaky.to_string().as_str(), "database", "default")
+    );
+    assert!(failures[0].3.contains("flaky 1 broke"), "{failures:?}");
+
+    app.command("queue:failed")
+        .await
+        .assert_successful()
+        .assert_output_contains(flaky.to_string().as_str());
+    app.command(&format!("queue:retry {flaky}"))
+        .await
+        .assert_successful()
+        .assert_error_output_contains(format!("Failed job `{flaky}` retried.").as_str());
+    app.command(&format!("queue:forget {flaky}"))
+        .await
+        .assert_exit_code(1)
+        .assert_error_output_contains("no failed job has the ID");
+    app.command("queue:clear")
+        .await
+        .assert_successful()
+        .assert_error_output_contains("1 job cleared from `database:default`.");
+}
+
+#[cfg(feature = "database-sqlite")]
+#[tokio::test]
+async fn sqlite_works_jobs_in_laravels_tables() {
+    let (_directory, url) = sqlite("queue-laravel-tables");
+    let app = laravel_application(url).await;
+    laravel_tables_contract(&app).await;
 }
 
 #[cfg(feature = "database-sqlite")]
@@ -622,6 +716,8 @@ async fn database_contracts(url: String) {
     let app = application(url.clone()).await;
     sizes_contract(&app).await;
     worker_contract(&app).await;
+    let app = laravel_application(url.clone()).await;
+    laravel_tables_contract(&app).await;
     #[cfg(feature = "database-sqlite")]
     crate::queue_batches::concurrent_completion_contract(&crate::queue_batches::application(url, "database").await)
         .await;

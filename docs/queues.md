@@ -179,6 +179,8 @@ pub async fn migrate(tx: &mut AnyTransaction<'_>) -> laravel::Result<()> {
 }
 ```
 
+The driver also works with the `jobs` and `failed_jobs` tables that PHP Laravel's migrations create, so an application sharing a database with a PHP Laravel application doesn't need tables of its own. Laravel's `jobs` table stores `reserved_at`, `available_at`, and `created_at` as integers of Unix seconds, and its `failed_jobs` table names the job's ID `uuid` and its error `exception`. The driver reads each table's columns the first time it uses the table and follows them. In Laravel's `jobs` table, delays and reservations count in whole seconds. PHP and Rust workers can't run each other's jobs, so give each application its own queue names. Laravel's `job_batches` table doesn't have the framework's `job_batch_jobs` table, so batches still need the framework's tables.
+
 Permanently failed jobs are written to `failed_jobs` regardless of which queue driver you use, except on [Laravel Cloud](#laravel-cloud), where managed queues store failed jobs in the Laravel Cloud dashboard so you can inspect, retry, or delete them there instead. If you prefer to discard failed jobs instead of storing them, set `queue.failed` to `FailedJobs::Discard` in [your queue configuration](#defining-your-own-connections):
 
 ```rust
