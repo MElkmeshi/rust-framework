@@ -331,7 +331,8 @@ impl ModelKey for String {
 /// query's `first_or_fail`.
 ///
 /// The error responds with a `404`. A JSON response's message names the model, and also the key
-/// when the lookup was by key. An HTML error page says "Not Found".
+/// when the lookup was by key, in Laravel's format: `No query results for model [User] 5`, or
+/// `No query results for model [User].` without a key. An HTML error page says "Not Found".
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error, crate::errors::Status)]
 #[status(404)]
 pub struct ModelNotFound {
@@ -360,12 +361,8 @@ impl ModelNotFound {
 impl fmt::Display for ModelNotFound {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match &self.key {
-            Some(key) => write!(
-                formatter,
-                "No query results for model `{}` with the key `{key}`.",
-                self.model
-            ),
-            None => write!(formatter, "No query results for model `{}`.", self.model),
+            Some(key) => write!(formatter, "No query results for model [{}] {key}", self.model),
+            None => write!(formatter, "No query results for model [{}].", self.model),
         }
     }
 }

@@ -146,6 +146,13 @@ fn app(debug: bool, reported: &Arc<Mutex<Vec<String>>>) -> Application {
                     }))
                 });
                 #[cfg(feature = "database")]
+                route.get("/posts/first", || async {
+                    Err::<(), _>(laravel::Error::from(laravel::model::ModelNotFound {
+                        model: "Post",
+                        key: None,
+                    }))
+                });
+                #[cfg(feature = "database")]
                 route.get("/posts/sole", || async {
                     Err::<(), _>(laravel::Error::from(laravel::db::RecordNotFound))
                 });
@@ -862,7 +869,8 @@ async fn client_errors_show_the_message_of_the_error_that_set_their_status(
 
 #[cfg(feature = "database")]
 #[rstest::rstest]
-#[case::model("/posts/abc", "No query results for model `Post` with the key `abc`.")]
+#[case::model("/posts/abc", "No query results for model [Post] abc")]
+#[case::first("/posts/first", "No query results for model [Post].")]
 #[case::record("/posts/sole", "No query results.")]
 #[tokio::test]
 async fn missing_rows_give_their_message_as_json_and_a_not_found_page(#[case] path: &str, #[case] detail: &str) {

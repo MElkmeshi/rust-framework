@@ -434,10 +434,7 @@ async fn models_write_and_load_relations(app: Application) -> laravel::Result<()
         let found = Label::find("rs").await?.map(|label| label.name);
         assert_eq!(found.as_deref(), Some("Rust"), "a String key finds by &str");
         let missing = Label::query().find_or_fail("zig").await.unwrap_err();
-        assert_eq!(
-            missing.to_string(),
-            "No query results for model `Label` with the key `zig`."
-        );
+        assert_eq!(missing.to_string(), "No query results for model [Label] zig");
         let linked = red.labels().joined().find_or_fail("rs").await?;
         assert_eq!((linked.name.as_str(), linked.join.pinned), ("Rust", true));
         assert!(

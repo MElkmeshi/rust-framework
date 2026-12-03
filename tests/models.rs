@@ -493,17 +493,14 @@ async fn find_uses_the_key_and_find_or_fail_is_a_404() -> laravel::Result<()> {
         let location = missing.location().map(|location| (location.file(), location.line()));
         assert_eq!(location, Some((file!(), line)));
         assert_eq!(missing.status(), 404);
-        assert_eq!(
-            missing.to_string(),
-            "No query results for model `User` with the key `3`."
-        );
+        assert_eq!(missing.to_string(), "No query results for model [User] 3");
         assert!(missing.is::<ModelNotFound>());
 
         let query = User::query().order_by(User::id.desc());
         assert_eq!(query.first_or_fail().await?, abigail);
         let missing = query.filter(User::votes.gt(0)).first_or_fail().await.unwrap_err();
         assert_eq!(missing.status(), 404);
-        assert_eq!(missing.to_string(), "No query results for model `User`.");
+        assert_eq!(missing.to_string(), "No query results for model [User].");
         assert!(missing.is::<ModelNotFound>());
 
         Ok(())

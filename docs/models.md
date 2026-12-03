@@ -420,7 +420,7 @@ To retrieve a single model by its primary key, call `find`, which returns `Optio
 let post: Option<Post> = Post::find(1).await?;
 ```
 
-If you'd rather fail with a `404` response when no matching row exists, use `find_or_fail`. It returns a `ModelNotFound` error that Laravel automatically converts into a `404` response (rendering ``No query results for model `Post` with the key `1`.`` for JSON clients or a 404 error page for browsers):
+If you'd rather fail with a `404` response when no matching row exists, use `find_or_fail`. It returns a `ModelNotFound` error that Laravel automatically converts into a `404` response (rendering `No query results for model [Post] 1` for JSON clients or a 404 error page for browsers):
 
 ```rust
 use laravel::prelude::*;
