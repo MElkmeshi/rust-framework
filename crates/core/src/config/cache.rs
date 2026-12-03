@@ -241,6 +241,37 @@ impl From<CustomStore> for StoreConfig {
     }
 }
 
+/// How a store encodes the values it keeps.
+///
+/// `Json` is the default. Choose `Php` for a store that a PHP Laravel application shares, such as
+/// while an application moves from PHP to Rust, so each application reads the values the other
+/// caches.
+///
+/// ```
+/// use laravel::config::cache::{DatabaseStore, RedisStore, Serializer};
+///
+/// let database = DatabaseStore::new().serializer(Serializer::Php);
+/// let redis = RedisStore::new().serializer(Serializer::Php);
+/// ```
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Serializer {
+    /// Encodes values as JSON, which holds anything Serde can serialize.
+    #[default]
+    Json,
+    /// Encodes values in the format of PHP's `serialize()`, as Laravel's database and Redis stores
+    /// keep them. The format holds null, booleans, integers, floats, strings, and arrays, so lists,
+    /// maps, and structs round-trip, and an enum variant with data is a one-entry array, as in
+    /// JSON. Reading a value that PHP cached as an object or an enum fails.
+    ///
+    /// The Redis store keeps integers and finite floats as their digits, as Laravel does, so both
+    /// applications can increment them. A numeric string that PHP cached in Redis reads as a
+    /// string or as a number. The database store base64-encodes a value that holds a NUL byte
+    /// on PostgreSQL and SQLite, as Laravel does. A failover store uses its first store's
+    /// serializer.
+    Php,
+}
+
 /// A store that keeps values in one database table and locks in another, with the `database`
 /// driver.
 ///
@@ -281,6 +312,8 @@ pub struct DatabaseStore {
     /// How often the store deletes expired values and locks in the background, or `None` to never
     /// delete them automatically. The default is one hour.
     pub prune_every: Option<ExactDuration>,
+    /// How the store encodes values. The default is JSON.
+    pub serializer: Serializer,
 }
 
 impl DatabaseStore {
@@ -294,6 +327,7 @@ impl DatabaseStore {
             lock_connection: None,
             lock_table: "cache_locks".into(),
             prune_every: Some(Duration::from_hours(1).into()),
+            serializer: Serializer::Json,
         }
     }
 
@@ -365,6 +399,14 @@ impl DatabaseStore {
         self.prune_every = None;
         self
     }
+
+    /// Sets how the store encodes values, such as [`Serializer::Php`] for a table that a PHP Laravel
+    /// application shares.
+    #[must_use]
+    pub const fn serializer(mut self, serializer: Serializer) -> Self {
+        self.serializer = serializer;
+        self
+    }
 }
 
 impl Default for DatabaseStore {
@@ -397,6 +439,8 @@ pub struct RedisStore {
     pub connection: String,
     /// The name of the Redis connection for locks. The default is `default`.
     pub lock_connection: String,
+    /// How the store encodes values. The default is JSON.
+    pub serializer: Serializer,
 }
 
 impl RedisStore {
@@ -407,6 +451,7 @@ impl RedisStore {
         Self {
             connection: "cache".into(),
             lock_connection: "default".into(),
+            serializer: Serializer::Json,
         }
     }
 
@@ -418,6 +463,7 @@ impl RedisStore {
         Self {
             connection: env.get("REDIS_CACHE_CONNECTION").unwrap_or(store.connection),
             lock_connection: env.get("REDIS_CACHE_LOCK_CONNECTION").unwrap_or(store.lock_connection),
+            ..store
         }
     }
 
@@ -432,6 +478,14 @@ impl RedisStore {
     #[must_use]
     pub fn lock_connection(mut self, name: impl Into<String>) -> Self {
         self.lock_connection = name.into();
+        self
+    }
+
+    /// Sets how the store encodes values, such as [`Serializer::Php`] for keys that a PHP Laravel
+    /// application shares.
+    #[must_use]
+    pub const fn serializer(mut self, serializer: Serializer) -> Self {
+        self.serializer = serializer;
         self
     }
 }

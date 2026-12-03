@@ -5,7 +5,7 @@ use std::time::Duration;
 use laravel::Application;
 use laravel::cache::{CacheManager, Repository};
 use laravel::config::Env;
-use laravel::config::cache::StoreConfig;
+use laravel::config::cache::{RedisStore, Serializer, StoreConfig};
 use laravel::config::redis::ConnectionConfig;
 use laravel::redis::{Commands, Connection, RedisManager, client};
 
@@ -351,4 +351,67 @@ async fn the_schedulers_locks_are_untraced_but_its_filters_are_not() {
         commands.iter().filter(|(_, untraced)| *untraced).count() >= 3,
         "the claim, the lock, and its release ran: {commands:?}"
     );
+}
+
+#[tokio::test]
+#[ignore = "requires LARAVEL_TEST_REDIS_URL pointing to a disposable Redis server"]
+async fn php_serialized_values_are_shared_with_a_php_laravel_application() -> laravel::Result<()> {
+    let (url, prefix) = (server(), key("cache-php"));
+    let app = Application::configure()
+        .replace_env(Env::from_iter([("CACHE_STORE", "redis")]))
+        .with_config({
+            let prefix = prefix.clone();
+            move |config, _| {
+                config.cache.prefix = prefix;
+                config
+                    .redis
+                    .add_connection("default", ConnectionConfig::new(url.clone()).database(14));
+                config
+                    .redis
+                    .add_connection("cache", ConnectionConfig::new(url).database(13));
+                config
+                    .cache
+                    .add_store("redis", RedisStore::new().serializer(Serializer::Php));
+            }
+        })
+        .create();
+
+    app.scope(async || {
+        let (cache, mut values, _) = stores(&app).await?;
+        let raw = |key: &str| format!("{prefix}{key}");
+
+        cache.put("roles", vec!["admin", "editor"], MINUTE).await?;
+        assert_eq!(
+            values.get(raw("roles")).await?.as_deref(),
+            Some(r#"a:2:{i:0;s:5:"admin";i:1;s:6:"editor";}"#)
+        );
+        cache.put("count", 5, MINUTE).await?;
+        cache.put("ratio", 0.5, MINUTE).await?;
+        assert_eq!(
+            values.get(raw("count")).await?.as_deref(),
+            Some("5"),
+            "numbers are kept as digits"
+        );
+        assert_eq!(values.get(raw("ratio")).await?.as_deref(), Some("0.5"));
+        assert_eq!(cache.increment("count", 2).await?, Some(7));
+        assert_eq!(cache.get::<i64>("count").await?, Some(7));
+
+        let _: () = values.set(raw("settings"), r#"a:1:{s:5:"theme";s:4:"dark";}"#).await?;
+        let _: () = values.set(raw("total"), "42").await?;
+        assert_eq!(
+            cache
+                .get::<std::collections::HashMap<String, String>>("settings")
+                .await?,
+            Some([("theme".to_owned(), "dark".to_owned())].into())
+        );
+        assert_eq!(cache.get::<u64>("total").await?, Some(42));
+        assert_eq!(cache.get::<String>("total").await?.as_deref(), Some("42"));
+
+        assert_eq!(cache.flexible("stats", MINUTE, HOUR, async || Ok(1)).await?, 1);
+        let created: Option<String> = values.get(raw("illuminate:cache:flexible:created:stats")).await?;
+        assert!(created.is_some_and(|created| created.parse::<i64>().is_ok()));
+
+        Ok(())
+    })
+    .await
 }

@@ -205,6 +205,24 @@ pub(crate) async fn store_contract(app: &Application, cache: &Repository) -> lar
 }
 
 #[tokio::test]
+async fn flexible_keeps_its_creation_time_under_laravels_key_in_seconds() -> laravel::Result<()> {
+    let app = app();
+    app.travel_to("2026-10-12T12:00:00.750Z".parse::<laravel::time::Timestamp>()?);
+
+    app.scope(async || {
+        assert_eq!(cache::flexible("stats", MINUTE, HOUR, async || Ok(1)).await?, 1);
+
+        assert_eq!(
+            cache::get::<i64>("illuminate:cache:flexible:created:stats").await?,
+            Some(1791806400)
+        );
+        assert!(!cache::has("laravel:flexible:created:stats").await?);
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
 async fn helpers_keep_typed_values_in_the_default_store() -> laravel::Result<()> {
     let app = app();
 

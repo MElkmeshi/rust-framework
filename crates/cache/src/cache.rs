@@ -6,6 +6,7 @@ mod lazy;
 mod lock;
 mod memo;
 mod memory;
+mod php;
 #[cfg(feature = "redis")]
 mod redis;
 mod repository;
@@ -22,7 +23,7 @@ use serde::Serialize;
 use serde::de::DeserializeOwned;
 
 use crate::Result;
-use crate::config::cache::{Cache as CacheConfig, StoreConfig};
+use crate::config::cache::{Cache as CacheConfig, Serializer, StoreConfig};
 #[cfg(feature = "redis")]
 use crate::container::ContainerInternals as _;
 use crate::container::{Container, Inject};
@@ -34,8 +35,11 @@ pub use self::lock::{Block, Lock, LockTimeout, owner_token};
 #[doc(hidden)]
 pub use self::memo::Memos;
 pub use self::memory::MemoryStore;
+use self::repository::Codec;
 pub use self::repository::Repository;
 pub use self::store::{DiscardStore, ErasedStore, Store, add_to_integer};
+#[doc(hidden)]
+pub use self::store::{add_to_stored_integer, increment_or_add_with};
 
 /// The application's cache stores, looked up by name.
 ///
@@ -56,16 +60,21 @@ pub type DatabaseStoreFactory = fn(&Container, &crate::config::cache::DatabaseSt
 
 enum Slot {
     Defined(StoreConfig),
-    Created { id: u64, store: Arc<dyn ErasedStore> },
+    Created {
+        id: u64,
+        store: Arc<dyn ErasedStore>,
+        codec: Codec,
+    },
 }
 
 impl Slot {
-    fn created(store: Arc<dyn ErasedStore>) -> Self {
+    fn created(store: Arc<dyn ErasedStore>, codec: Codec) -> Self {
         static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 
         Self::Created {
             id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
             store,
+            codec,
         }
     }
 }
@@ -147,34 +156,56 @@ impl CacheManager {
     /// store whose table name isn't an identifier. A store whose driver needs a Cargo feature that
     /// isn't enabled fails on its first operation instead.
     pub fn store(&self, name: &str) -> Result<Repository> {
-        let (id, store) = self.resolve(name)?;
+        let (id, store, codec) = self.resolve(name)?;
 
-        Ok(Repository::new(name, Arc::clone(&self.prefix), store, id))
+        Ok(Repository::new(name, Arc::clone(&self.prefix), store, id, codec))
     }
 
-    fn resolve(&self, name: &str) -> Result<(u64, Arc<dyn ErasedStore>)> {
+    fn resolve(&self, name: &str) -> Result<(u64, Arc<dyn ErasedStore>, Codec)> {
         let config = match self.stores.lock().unwrap_or_else(PoisonError::into_inner).get(name) {
             None => return Err(crate::error::fail(format!("cache store `{name}` isn't defined"))),
-            Some(Slot::Created { id, store }) => return Ok((*id, Arc::clone(store))),
+            Some(Slot::Created { id, store, codec }) => return Ok((*id, Arc::clone(store), *codec)),
             Some(Slot::Defined(config)) => config.clone(),
         };
 
         // Create outside the lock, since a failover store resolves the stores it uses...
         let created = self.create(name, &config)?;
+        let codec = self.codec(&config)?;
 
         let mut stores = self.stores.lock().unwrap_or_else(PoisonError::into_inner);
         let slot = stores.entry(name.to_owned()).or_insert(Slot::Defined(config));
         if let Slot::Defined(_) = slot {
-            *slot = Slot::created(created);
+            *slot = Slot::created(created, codec);
         }
-        let Slot::Created { id, store } = slot else {
+        let Slot::Created { id, store, codec } = slot else {
             unreachable!("the store was just created");
         };
 
-        let resolved = (*id, Arc::clone(store));
+        let resolved = (*id, Arc::clone(store), *codec);
         drop(stores);
 
         Ok(resolved)
+    }
+
+    fn codec(&self, config: &StoreConfig) -> Result<Codec> {
+        let serializer = match config {
+            StoreConfig::Database(store) => store.serializer,
+            StoreConfig::Redis(store) => store.serializer,
+            StoreConfig::Failover(failover) => {
+                return match failover.stores.first() {
+                    Some(first) => Ok(self.resolve(first)?.2),
+                    None => Ok(Codec::Json),
+                };
+            }
+            _ => Serializer::Json,
+        };
+
+        Ok(match serializer {
+            Serializer::Php => Codec::Php {
+                numbers_unserialized: matches!(config, StoreConfig::Redis(_)),
+            },
+            _ => Codec::Json,
+        })
     }
 
     /// The default store, named by `config.cache.default`.
@@ -214,7 +245,7 @@ impl CacheManager {
     /// ```
     pub fn add_store(&self, name: impl Into<String>, store: impl Store) {
         let name = name.into();
-        let slot = Slot::created(Arc::new(store));
+        let slot = Slot::created(Arc::new(store), Codec::Json);
         let replaced = self
             .stores
             .lock()

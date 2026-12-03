@@ -9,6 +9,7 @@ use serde::de::DeserializeOwned;
 use tracing::Instrument;
 
 use super::lock::Lock;
+use super::php;
 use super::store::ErasedStore;
 use crate::clock::exact_duration;
 use crate::context::{Context, Internals};
@@ -20,7 +21,9 @@ const TARGET: &str = crate::foundation::telemetry::CACHE_TARGET;
 /// A named cache store that reads and writes typed values. [`laravel::cache::store`](super::store)
 /// returns one.
 ///
-/// The repository encodes values as JSON, so it can cache anything Serde can serialize. Reading
+/// The repository encodes values as JSON, so it can cache anything Serde can serialize, or in the
+/// format of PHP's `serialize()` for a store configured with
+/// [`Serializer::Php`](crate::config::cache::Serializer::Php). Reading
 /// a value back as another type is an error rather than a miss, except in [`remember`](Self::remember)
 /// and [`flexible`](Self::flexible), which compute a new value. The repository prefixes every key with
 /// the cache prefix. Repositories are cheap to clone and share their store.
@@ -58,16 +61,25 @@ pub struct Repository {
     prefix: Arc<str>,
     store: Arc<dyn ErasedStore>,
     id: u64,
+    codec: Codec,
     memoized: bool,
 }
 
+/// How a repository encodes the values it stores.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Codec {
+    Json,
+    Php { numbers_unserialized: bool },
+}
+
 impl Repository {
-    pub(super) fn new(name: &str, prefix: Arc<str>, store: Arc<dyn ErasedStore>, id: u64) -> Self {
+    pub(super) fn new(name: &str, prefix: Arc<str>, store: Arc<dyn ErasedStore>, id: u64, codec: Codec) -> Self {
         Self {
             name: name.into(),
             prefix,
             store,
             id,
+            codec,
             memoized: false,
         }
     }
@@ -520,7 +532,7 @@ impl Repository {
     {
         let ttl = exact_duration(ttl);
         if let (Some(value), _) = self.read(key).await?
-            && let Ok(value) = serde_json::from_str(&value)
+            && let Ok(value) = self.decode(key, &value)
         {
             return Ok(value);
         }
@@ -583,10 +595,10 @@ impl Repository {
         let (value, created) = (found.next().flatten(), found.next().flatten());
 
         if let (Some(value), Some(created)) = (value, created)
-            && let Ok(value) = serde_json::from_str::<T>(&value)
+            && let Ok(value) = self.decode::<T>(key, &value)
+            && let Ok(created) = self.decode::<i64>(key, &created)
         {
-            let created: i64 = serde_json::from_str(&created)?;
-            if milliseconds_now() < created.saturating_add(milliseconds(fresh)) {
+            if seconds_now() < created.saturating_add(seconds(fresh)) {
                 return Ok(value);
             }
 
@@ -686,8 +698,13 @@ impl Repository {
     }
 
     fn encode(&self, key: &str, value: impl Serialize) -> Result<String> {
-        serde_json::to_string(&value).map_err(|error| {
-            Error::from(error).context(format!(
+        let encoded = match self.codec {
+            Codec::Json => serde_json::to_string(&value).map_err(Error::from),
+            Codec::Php { numbers_unserialized } => php::encode(&value, numbers_unserialized).map_err(Error::from),
+        };
+
+        encoded.map_err(|error| {
+            error.context(format!(
                 "the value for `{key}` in cache store `{}` can't be cached",
                 self.name
             ))
@@ -708,8 +725,13 @@ impl Repository {
     }
 
     fn decode<T: DeserializeOwned>(&self, key: &str, value: &str) -> Result<T> {
-        serde_json::from_str(value).map_err(|error| {
-            Error::from(error).context(format!(
+        let decoded = match self.codec {
+            Codec::Json => serde_json::from_str(value).map_err(Error::from),
+            Codec::Php { .. } => php::decode(value).map_err(Error::from),
+        };
+
+        decoded.map_err(|error| {
+            error.context(format!(
                 "the cached value of `{key}` in cache store `{}` can't be read",
                 self.name
             ))
@@ -840,7 +862,7 @@ impl Repository {
         let value_key = self.key(key);
         let values = vec![
             (value_key.clone(), value),
-            (created_key.clone(), milliseconds_now().to_string()),
+            (created_key.clone(), self.encode(key, seconds_now())?),
         ];
 
         let started = Instant::now();
@@ -862,7 +884,7 @@ impl Repository {
         let key = key.to_owned();
         let refresh = async move {
             let lock = repository.lock(
-                &format!("laravel:flexible:lock:{key}"),
+                &format!("illuminate:cache:flexible:lock:{key}"),
                 stale.max(Duration::from_secs(1)),
             );
 
@@ -871,7 +893,7 @@ impl Repository {
                     .store
                     .get(&repository.key(&flexible_created_key(&key)))
                     .await?;
-                if current.and_then(|current| current.parse::<i64>().ok()) != Some(created) {
+                if current.and_then(|current| repository.decode::<i64>(&key, &current).ok()) != Some(created) {
                     return Ok(());
                 }
 
@@ -892,20 +914,26 @@ pub(super) fn context() -> Context {
     Context::expect("laravel::cache")
 }
 
+/// The key where `flexible` keeps when it computed a key's value, in seconds, as Laravel does.
 fn flexible_created_key(key: &str) -> String {
-    format!("laravel:flexible:created:{key}")
+    format!("illuminate:cache:flexible:created:{key}")
 }
 
-fn milliseconds_now() -> i64 {
+fn seconds_now() -> i64 {
     let elapsed = crate::clock::system_now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default();
 
-    i64::try_from(elapsed.as_millis()).unwrap_or(i64::MAX)
+    i64::try_from(elapsed.as_secs()).unwrap_or(i64::MAX)
 }
 
-fn milliseconds(duration: Duration) -> i64 {
-    i64::try_from(duration.as_millis()).unwrap_or(i64::MAX)
+/// The duration in whole seconds, rounded up, so a value fresh for less than a second is fresh at all.
+fn seconds(duration: Duration) -> i64 {
+    let whole = duration
+        .as_secs()
+        .saturating_add(u64::from(duration.subsec_nanos() > 0));
+
+    i64::try_from(whole).unwrap_or(i64::MAX)
 }
 
 impl fmt::Debug for Repository {

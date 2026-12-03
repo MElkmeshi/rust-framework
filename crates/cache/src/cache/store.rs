@@ -55,7 +55,10 @@ use crate::error::{Error, Result};
 ///
 /// Keys arrive with the cache prefix already applied. Values are JSON that the
 /// [`Repository`](super::Repository) encodes. An integer is stored as its decimal digits, so a
-/// store can increment it in place. Every value arrives with a TTL, which is never zero.
+/// store can increment it in place. A failover store whose first store uses
+/// [`Serializer::Php`](crate::config::cache::Serializer::Php) passes values in PHP's `serialize()`
+/// format, where an integer is `i:42;`, or its digits when the first store is Redis. Every value
+/// arrives with a TTL, which is never zero.
 ///
 /// By default, `increment_or_add`, `touch`, `many`, and `put_many` call the required methods. A
 /// store may override them to do the work in one step. `compare_and_swap` fails by default, and
@@ -118,20 +121,7 @@ pub trait Store: Send + Sync + 'static {
     ///
     /// Fails when the store can't be written, when the value isn't an integer, or on overflow.
     fn increment_or_add(&self, key: &str, by: i64, ttl: Duration) -> impl Future<Output = Result<i64>> + Send {
-        async move {
-            for _ in 0..3 {
-                if let Some(value) = self.increment(key, by).await? {
-                    return Ok(value);
-                }
-                if self.add(key, by.to_string(), ttl).await? {
-                    return Ok(by);
-                }
-            }
-
-            Err(crate::error::fail(format!(
-                "the cached value of `{key}` kept changing while it was incremented"
-            )))
-        }
+        increment_or_add_with(self, key, by, ttl, by.to_string())
     }
 
     /// Store `new` for `ttl` only when the key's value is `current`, atomically, and say whether
@@ -422,6 +412,50 @@ pub fn add_to_integer(key: &str, value: &str, by: i64) -> Result<i64> {
     };
 
     current.checked_add(by).ok_or_else(|| overflow(key))
+}
+
+/// Add `by` to an integer stored as its digits, or as PHP's `serialize()` writes one, such as `i:41;`,
+/// and return the sum with the value to store in the same format.
+///
+/// # Errors
+///
+/// Fails when `value` isn't an integer or adding `by` overflows `i64`.
+pub fn add_to_stored_integer(key: &str, value: &str, by: i64) -> Result<(i64, String)> {
+    if let Some(digits) = value.strip_prefix("i:").and_then(|value| value.strip_suffix(';')) {
+        let sum = add_to_integer(key, digits, by)?;
+        return Ok((sum, format!("i:{sum};")));
+    }
+
+    let sum = add_to_integer(key, value, by)?;
+
+    Ok((sum, sum.to_string()))
+}
+
+/// Increment a key's integer, or else add `added`, the stored form of `by`, as
+/// [`Store::increment_or_add`] does by default.
+///
+/// # Errors
+///
+/// Fails when the store can't be read or written, when the value isn't an integer, or on overflow.
+pub async fn increment_or_add_with<S: Store + ?Sized>(
+    store: &S,
+    key: &str,
+    by: i64,
+    ttl: Duration,
+    added: String,
+) -> Result<i64> {
+    for _ in 0..3 {
+        if let Some(value) = store.increment(key, by).await? {
+            return Ok(value);
+        }
+        if store.add(key, added.clone(), ttl).await? {
+            return Ok(by);
+        }
+    }
+
+    Err(crate::error::fail(format!(
+        "the cached value of `{key}` kept changing while it was incremented"
+    )))
 }
 
 pub(super) fn not_an_integer(key: &str) -> Error {

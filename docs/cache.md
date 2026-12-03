@@ -6,6 +6,7 @@
     - [The Redis store](#the-redis-store)
     - [Failing over](#failing-over)
     - [Defining your own stores](#defining-your-own-stores)
+    - [Sharing a cache with PHP Laravel](#sharing-a-cache-with-php-laravel)
 - [Using the cache](#using-the-cache)
     - [Retrieving items](#retrieving-items)
     - [Retrieve and store](#retrieve-and-store)
@@ -182,6 +183,33 @@ mod cache;
 ```
 
 You can then access the store by name using `cache::store("reports")`.
+
+<a name="sharing-a-cache-with-php-laravel"></a>
+### Sharing a cache with PHP Laravel
+
+By default, stores encode values as JSON. PHP Laravel stores values in the format of PHP's `serialize()`, so while a PHP Laravel application and your Rust application share a cache, such as during a migration from PHP, each can't read the values the other caches. Give the shared stores the `Php` serializer, and both applications read and write the same values:
+
+```rust
+// src/config/cache.rs
+use laravel::config::cache::{Cache, DatabaseStore, RedisStore, Serializer};
+use laravel::config::{self, Env};
+
+#[config::section]
+fn cache(env: &Env) -> Cache {
+    let mut cache = Cache::from_env(env);
+
+    cache.add_store("database", DatabaseStore::from_env(env).serializer(Serializer::Php));
+    cache.add_store("redis", RedisStore::from_env(env).serializer(Serializer::Php));
+
+    cache
+}
+```
+
+The format holds null, booleans, integers, floats, strings, and arrays, so lists, maps, and structs cached by either application can be read by the other. Floats are written as PHP writes them, so `0.1` is stored as `d:0.1;`. Like PHP Laravel, the Redis store keeps integers and floats as plain digits, so both applications can increment the same counter, and the database store base64-encodes values containing a NUL byte on PostgreSQL and SQLite. `flexible` keeps its timestamps under the same keys as PHP Laravel, so the two applications refresh a stale value only once between them.
+
+Reading a value that PHP cached as an object, such as a collection, a model, or a date, or as an enum, returns an error. Cache plain arrays and scalars in the PHP application for any key both applications read. A numeric string that PHP cached in Redis, such as `"42"`, can be read as a string or as a number.
+
+Keys must match too. Give both applications the same `CACHE_PREFIX`. The `database` store keeps expiration times in a timestamp column, while PHP Laravel's `cache` table keeps them as integers, so the two applications can't share a cache table yet. Share a Redis store instead. PHP Laravel's Redis connections also prepend `REDIS_PREFIX`, which defaults to your application's name followed by `_database_`, so either set `REDIS_PREFIX` to an empty string in the PHP application or include its value at the start of `CACHE_PREFIX` in the Rust application. The PHP application's Redis connection must not set phpredis's `serializer` or `compression` options.
 
 <a name="using-the-cache"></a>
 ## Using the cache

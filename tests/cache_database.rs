@@ -3,7 +3,7 @@ use std::time::Duration;
 use laravel::Application;
 use laravel::cache::{self, CacheManager, Repository};
 use laravel::config::Env;
-use laravel::config::cache::DatabaseStore;
+use laravel::config::cache::{DatabaseStore, Serializer};
 use laravel::config::database::ConnectionConfig;
 use laravel::db::{self, AnyConnection, DatabaseManager, Driver};
 use laravel::testing::MakesConsoleRequests;
@@ -384,6 +384,101 @@ async fn rows_hold_prefixed_keys_json_values_and_expirations() -> laravel::Resul
         ]
     );
     Ok(())
+}
+
+#[tokio::test]
+async fn php_serialized_rows_are_shared_with_a_php_laravel_application() -> laravel::Result<()> {
+    let directory = TempDir::new("cache-sqlite-php");
+    let app = application(
+        sqlite(&directory),
+        DatabaseStore::new().without_pruning().serializer(Serializer::Php),
+    )
+    .await?;
+    app.travel_to("2026-10-12T12:00:00Z".parse::<laravel::time::Timestamp>()?);
+    let connection = db_connection(&app).await?;
+    let raw = async |key: &str| -> laravel::Result<Option<String>> {
+        connection
+            .table("laravel_cache")
+            .filter(db::col("key").eq(format!("laravel_cache_{key}")))
+            .value("value")
+            .await
+    };
+
+    #[derive(Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+    struct Settings {
+        theme: String,
+        items: Vec<i64>,
+    }
+
+    let cache = store(&app, "database").await?;
+    app.scope(async || {
+        cache
+            .put(
+                "profile",
+                serde_json::json!({ "name": "Taylor", "roles": ["admin"], "score": 0.1 }),
+                MINUTE,
+            )
+            .await?;
+        assert_eq!(
+            raw("profile").await?.as_deref(),
+            Some(r#"a:3:{s:4:"name";s:6:"Taylor";s:5:"roles";a:1:{i:0;s:5:"admin";}s:5:"score";d:0.1;}"#),
+            "values are written as PHP's serialize() writes them"
+        );
+
+        connection
+            .table("laravel_cache")
+            .insert(db::values! {
+                key: "laravel_cache_settings",
+                value: r#"a:2:{s:5:"theme";s:4:"dark";s:5:"items";a:2:{i:0;i:1;i:1;i:2;}}"#,
+                expiration: laravel::now().timestamp() + MINUTE,
+            })
+            .await?;
+        assert_eq!(
+            cache.get::<Settings>("settings").await?,
+            Some(Settings {
+                theme: "dark".into(),
+                items: vec![1, 2],
+            }),
+            "values PHP wrote are read"
+        );
+
+        cache.put("count", 5, MINUTE).await?;
+        assert_eq!(raw("count").await?.as_deref(), Some("i:5;"));
+        assert_eq!(cache.increment("count", 2).await?, Some(7));
+        assert_eq!(raw("count").await?.as_deref(), Some("i:7;"), "counters stay serialized");
+        assert_eq!(cache.increment_or_add("visits", 3, MINUTE).await?, 3);
+        assert_eq!(raw("visits").await?.as_deref(), Some("i:3;"));
+        assert_eq!(cache.get::<i64>("visits").await?, Some(3));
+
+        cache.put("binary", "a\0b", MINUTE).await?;
+        assert_eq!(
+            raw("binary").await?.as_deref(),
+            Some("czozOiJhAGIiOw=="),
+            "SQLite keeps a value with a NUL byte base64-encoded, as Laravel does"
+        );
+        assert_eq!(cache.get::<String>("binary").await?.as_deref(), Some("a\0b"));
+        assert_eq!(cache.many::<String>(["binary"]).await?, [Some("a\0b".to_owned())]);
+
+        assert_eq!(cache::flexible("stats", MINUTE, HOUR, async || Ok(1)).await?, 1);
+        assert_eq!(
+            raw("illuminate:cache:flexible:created:stats").await?.as_deref(),
+            Some("i:1791806400;")
+        );
+
+        connection
+            .table("laravel_cache")
+            .insert(db::values! {
+                key: "laravel_cache_object",
+                value: r#"O:8:"stdClass":0:{}"#,
+                expiration: laravel::now().timestamp() + MINUTE,
+            })
+            .await?;
+        let error = cache.get::<serde_json::Value>("object").await.unwrap_err();
+        assert!(format!("{error:#}").contains("a PHP object"), "{error:#}");
+
+        Ok(())
+    })
+    .await
 }
 
 #[tokio::test]

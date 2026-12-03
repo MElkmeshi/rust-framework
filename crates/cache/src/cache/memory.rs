@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, SystemTime};
 
-use super::store::{Store, add_to_integer};
+use super::store::{Store, add_to_stored_integer};
 use crate::error::Result;
 
 /// A store that keeps values in this process's memory. `MemoryStore` is the `memory` driver.
@@ -110,8 +110,8 @@ impl Store for MemoryStore {
             return Ok(None);
         };
 
-        let value = add_to_integer(key, &entry.value, by)?;
-        entry.value = value.to_string();
+        let (value, stored) = add_to_stored_integer(key, &entry.value, by)?;
+        entry.value = stored;
 
         Ok(Some(value))
     }
@@ -136,8 +136,8 @@ impl Store for MemoryStore {
         let now = crate::clock::system_now();
         let mut entries = self.entries();
         if let Some(entry) = entries.live(key, now) {
-            let value = add_to_integer(key, &entry.value, by)?;
-            entry.value = value.to_string();
+            let (value, stored) = add_to_stored_integer(key, &entry.value, by)?;
+            entry.value = stored;
             return Ok(value);
         }
 

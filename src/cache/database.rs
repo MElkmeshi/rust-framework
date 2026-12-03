@@ -4,10 +4,12 @@ use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Arc, Weak};
 use std::time::Duration;
 
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD;
 use jiff::Timestamp;
 
-use super::{Store, add_to_integer};
-use crate::config::cache::DatabaseStore as DatabaseStoreConfig;
+use super::{Store, add_to_stored_integer, increment_or_add_with};
+use crate::config::cache::{DatabaseStore as DatabaseStoreConfig, Serializer};
 use crate::container::Container;
 use crate::db::{AnyConnection, Builder, DatabaseManager, Driver, Values, col, values};
 use crate::error::Result;
@@ -19,6 +21,7 @@ pub(super) struct DatabaseStore {
     lock_connection: Option<String>,
     lock_table: String,
     prune_every: Option<Duration>,
+    php_values: bool,
     /// When this process next checks whether a prune is due, in seconds on the application's clock.
     next_prune_check: AtomicI64,
     /// The store itself, for the background prune task to own.
@@ -55,6 +58,7 @@ impl DatabaseStore {
             lock_connection: config.lock_connection.clone(),
             lock_table: config.lock_table.clone(),
             prune_every: config.prune_every.map(Duration::from),
+            php_values: config.serializer == Serializer::Php,
             next_prune_check: AtomicI64::new(0),
             this: this.clone(),
         }))
@@ -79,6 +83,34 @@ impl DatabaseStore {
             Driver::Sqlite => connection,
             _ => connection.outside_transaction(),
         })
+    }
+
+    /// Whether values that PHP's `serialize()` wrote are base64-encoded when they hold a NUL byte, as
+    /// Laravel does on PostgreSQL and SQLite, whose text columns can't keep one.
+    fn encodes_nul_bytes(&self) -> Result<bool> {
+        Ok(self.php_values && matches!(self.connection()?.driver(), Driver::Postgres | Driver::Sqlite))
+    }
+
+    /// The text to store for a value.
+    fn stored(&self, value: String) -> Result<String> {
+        if value.contains('\0') && self.encodes_nul_bytes()? {
+            return Ok(STANDARD.encode(value));
+        }
+
+        Ok(value)
+    }
+
+    /// The value for stored text, decoding it when Laravel base64-encoded it, which leaves no `:` or `;`.
+    fn unstored(&self, stored: String) -> Result<String> {
+        if stored.contains([':', ';']) || stored.parse::<f64>().is_ok() || !self.encodes_nul_bytes()? {
+            return Ok(stored);
+        }
+
+        Ok(STANDARD
+            .decode(&stored)
+            .ok()
+            .and_then(|decoded| String::from_utf8(decoded).ok())
+            .unwrap_or(stored))
     }
 
     fn values(&self) -> Result<Builder> {
@@ -179,7 +211,7 @@ impl Store for DatabaseStore {
             return Ok(None);
         }
 
-        Ok(Some(value))
+        Ok(Some(self.unstored(value)?))
     }
 
     async fn put(&self, key: &str, value: String, ttl: Duration) -> Result<()> {
@@ -188,6 +220,7 @@ impl Store for DatabaseStore {
 
     async fn add(&self, key: &str, value: String, ttl: Duration) -> Result<bool> {
         self.prune_when_due();
+        let value = self.stored(value)?;
         let values = self.values()?;
 
         values
@@ -220,7 +253,7 @@ impl Store for DatabaseStore {
                 return Ok(None);
             }
 
-            let value = add_to_integer(key, &current, by)?;
+            let (value, stored) = add_to_stored_integer(key, &current, by)?;
             if by == 0 {
                 return Ok(Some(value));
             }
@@ -228,7 +261,7 @@ impl Store for DatabaseStore {
             let updated = values
                 .clone()
                 .filter(col("value").eq(current))
-                .update(values! { value: value.to_string() })
+                .update(values! { value: stored })
                 .await?;
             if updated > 0 {
                 return Ok(Some(value));
@@ -255,10 +288,21 @@ impl Store for DatabaseStore {
         Ok(())
     }
 
+    async fn increment_or_add(&self, key: &str, by: i64, ttl: Duration) -> Result<i64> {
+        let added = if self.php_values {
+            format!("i:{by};")
+        } else {
+            by.to_string()
+        };
+
+        increment_or_add_with(self, key, by, ttl, added).await
+    }
+
     async fn compare_and_swap(&self, key: &str, current: Option<&str>, new: String, ttl: Duration) -> Result<bool> {
         let Some(current) = current else {
             return self.add(key, new, ttl).await;
         };
+        let (current, new) = (self.stored(current.to_owned())?, self.stored(new)?);
 
         let swapped = self
             .values()?
@@ -299,7 +343,9 @@ impl Store for DatabaseStore {
             .map(|(key, value, _)| (key, value))
             .collect();
 
-        Ok(keys.iter().map(|key| found.get(key).cloned()).collect())
+        keys.iter()
+            .map(|key| found.get(key).cloned().map(|value| self.unstored(value)).transpose())
+            .collect()
     }
 
     async fn put_many(&self, values: Vec<(String, String)>, ttl: Duration) -> Result<()> {
@@ -319,8 +365,8 @@ impl Store for DatabaseStore {
         let expiration = self.value_expiration(ttl)?;
         let rows: Vec<Values> = unique
             .into_iter()
-            .map(|(key, value)| values! { key: key, value: value, expiration: expiration })
-            .collect();
+            .map(|(key, value)| Ok(values! { key: key, value: self.stored(value)?, expiration: expiration }))
+            .collect::<Result<_>>()?;
         self.values()?.upsert(rows, ["key"], ["value", "expiration"]).await?;
 
         Ok(())
