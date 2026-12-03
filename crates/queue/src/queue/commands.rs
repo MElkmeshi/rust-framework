@@ -17,7 +17,7 @@ use tracing::Instrument;
 use self::control::{Next, Signals};
 use super::QueueManager;
 use super::events::JobOutcome;
-use super::worker::{Processed, Worker};
+use super::worker::{Defaults, Processed, Worker};
 use crate::console::markup::clean;
 use crate::console::theme::{elapsed, type_label};
 use crate::console::{Commands, Console, clap, trap_stop};
@@ -61,6 +61,15 @@ struct Work {
     /// Stop once no job is available.
     #[arg(long)]
     stop_when_empty: bool,
+    /// How many times to run a job that doesn't set its own `tries`, or 0 for no limit.
+    #[arg(long, default_value_t = 1, value_name = "COUNT")]
+    tries: u32,
+    /// How many seconds an attempt of a job that doesn't set its own `timeout` may run, or 0 for no limit.
+    #[arg(long, default_value_t = 60, value_name = "SECONDS")]
+    timeout: u64,
+    /// How many seconds to wait before retrying a job that doesn't set its own `backoff`, as `10,60` for one wait per retry.
+    #[arg(long, value_delimiter = ',', value_name = "SECONDS")]
+    backoff: Vec<u64>,
 }
 
 #[crate::console::command(long_running)]
@@ -68,7 +77,7 @@ impl Work {
     async fn handle(self, manager: Inject<QueueManager>, console: &mut Console) -> Result<()> {
         let mut stop = trap_stop(console)?;
         let (connection, queue) = manager.route(self.connection.as_deref(), None)?;
-        let worker = Arc::new(Worker::new(&manager, &connection).await?);
+        let worker = Arc::new(Worker::new(&manager, &connection, self.defaults()).await?);
         let queues = if self.queue.is_empty() {
             vec![queue]
         } else {
@@ -164,6 +173,20 @@ impl Work {
             running => console.info(format!("Waiting for {running} running jobs to finish.")),
         }
         lost.or(drain(&mut running, console).await).map_or(Ok(()), Err)
+    }
+}
+
+impl Work {
+    fn defaults(&self) -> Defaults {
+        Defaults {
+            tries: self.tries,
+            timeout: (self.timeout > 0).then(|| Duration::from_secs(self.timeout)),
+            backoff: self
+                .backoff
+                .iter()
+                .map(|&seconds| Duration::from_secs(seconds).into())
+                .collect(),
+        }
     }
 }
 

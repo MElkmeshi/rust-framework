@@ -606,9 +606,9 @@ With these options, a failing job waits 10 seconds before its second attempt and
 | Option | Description | Default |
 | --- | --- | --- |
 | `queue = "podcasts"` | Default queue when `on_queue` is not specified at dispatch | The connection's default queue |
-| `tries = 3` | Maximum number of attempts, including releases | `1` |
-| `backoff = 30.seconds()` | Wait before retrying, or a list like `[10.seconds(), 1.minutes()]` | No delay |
-| `timeout = 2.minutes()` | Maximum duration for a single attempt | 60 seconds |
+| `tries = 3` | Maximum number of attempts, including releases | The worker's `--tries`, `1` by default |
+| `backoff = 30.seconds()` | Wait before retrying, or a list like `[10.seconds(), 1.minutes()]` | The worker's `--backoff`, no delay by default |
+| `timeout = 2.minutes()` | Maximum duration for a single attempt | The worker's `--timeout`, 60 seconds by default |
 | `retry_for = 1.hours()` | Time window after dispatch during which the job may be retried, replacing `tries` | No limit |
 | `max_errors = 3` | Maximum failed attempts before [stopping retries](#limiting-errors) | Governed by `tries` |
 | `debounce_for`, `max_wait` | Deduplication window for [debounced jobs](#debounced-jobs) | Not debounced |
@@ -1222,8 +1222,13 @@ laravel queue:work --queue=high,default
 | `--max-jobs=1000` | Exit after processing this many jobs | No limit |
 | `--max-time=3600` | Exit after running for this many seconds | No limit |
 | `--stop-when-empty` | Exit once all monitored queues are empty | Off |
+| `--tries=3` | Attempts for jobs that don't set their own `tries`, or `0` for no limit | `1` |
+| `--timeout=120` | Seconds an attempt may run for jobs that don't set their own `timeout`, or `0` for no limit | `60` |
+| `--backoff=10,60` | Seconds to wait before each retry for jobs that don't set their own `backoff` | No delay |
 
 Before exiting, the worker finishes any jobs currently in flight.
+
+A job's own [`tries`, `timeout`, and `backoff`](#job-options) always take precedence over the worker's `--tries`, `--timeout`, and `--backoff`, so these flags only set the defaults for jobs that leave them out. Like `#[job(backoff)]`, the last `--backoff` value repeats for any later retries.
 
 Queue workers also run your application's [ticks](tasks.md#ticks) alongside the HTTP server. If a tick only applies to web requests (like flushing counters buffered by HTTP handlers), restrict it with `.when(|host| host.is_server())`.
 

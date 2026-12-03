@@ -18,10 +18,6 @@ use crate::foundation::telemetry::untraced;
 use crate::rate_limit::TooManyAttempts;
 use crate::{Error, Result};
 
-const DEFAULT_TRIES: u32 = 1;
-
-const DEFAULT_TIMEOUT: Duration = Duration::from_secs(60);
-
 const ERRORS_TTL: Duration = Duration::from_secs(24 * 60 * 60);
 
 #[derive(Debug)]
@@ -35,15 +31,25 @@ pub(crate) struct Processed {
 
 pub(crate) type Reserved = Arc<dyn ErasedJob>;
 
+/// The `tries`, `timeout` and `backoff` a worker gives the jobs that don't set their own. A
+/// `tries` of 0 and a `timeout` of `None` set no limit.
+#[derive(Clone, Debug)]
+pub(crate) struct Defaults {
+    pub(crate) tries: u32,
+    pub(crate) timeout: Option<Duration>,
+    pub(crate) backoff: Vec<crate::time::ExactDuration>,
+}
+
 pub(crate) struct Worker {
     connection: String,
     driver: Arc<dyn ErasedDriver>,
+    defaults: Defaults,
     #[cfg(feature = "database")]
     failed: Option<database::Failed>,
 }
 
 impl Worker {
-    pub(crate) async fn new(manager: &QueueManager, connection: &str) -> Result<Self> {
+    pub(crate) async fn new(manager: &QueueManager, connection: &str, defaults: Defaults) -> Result<Self> {
         let driver = manager.driver(connection).await?;
         #[cfg_attr(
             not(feature = "database"),
@@ -54,6 +60,7 @@ impl Worker {
         Ok(Self {
             connection: connection.to_owned(),
             driver,
+            defaults,
             #[cfg(feature = "database")]
             failed,
         })
@@ -69,9 +76,12 @@ impl Worker {
             Ok(payload) => payload,
             Err(error) => return self.unreadable(&job, error, started).await,
         };
-        let options = __Registration::find(&payload.job)
+        let mut options = __Registration::find(&payload.job)
             .map(|registered| registered.options())
             .unwrap_or_default();
+        if options.backoff.is_empty() {
+            options.backoff.clone_from(&self.defaults.backoff);
+        }
         let run = Run {
             worker: self,
             job: &job,
@@ -81,7 +91,8 @@ impl Worker {
                 queue: job.queue(),
                 number: job.attempts(),
             },
-            timeout: options.timeout.map_or(DEFAULT_TIMEOUT, Duration::from),
+            tries: options.tries.unwrap_or(self.defaults.tries),
+            timeout: options.timeout.map(Duration::from).or(self.defaults.timeout),
             errors: options.max_errors.map(|max| Errors::new(payload.id, max)),
             options,
         };
@@ -203,22 +214,20 @@ struct Run<'a> {
     payload: &'a Payload,
     place: Place<'a>,
     options: JobOptions,
-    timeout: Duration,
+    tries: u32,
+    timeout: Option<Duration>,
     errors: Option<Errors>,
 }
 
 impl Run<'_> {
     async fn attempt(&self) -> (Outcome, Option<ContextValues>) {
-        if let Some(error) = exhausted(self.job, self.payload, &self.options, self.errors.as_ref())
-            .instrument(untraced())
-            .await
-        {
+        if let Some(error) = self.exhausted().instrument(untraced()).await {
             return (Outcome::Failed { error, retry: false }, None);
         }
         let renewals = heartbeat(Arc::clone(self.job)).instrument(untraced());
         let heartbeat = AbortOnDrop(crate::task::spawn(renewals));
 
-        let ran = match tokio::time::timeout(self.timeout, self.payload.attempt(self.place)).await {
+        let ran = match within(self.timeout, self.payload.attempt(self.place)).await {
             Ok(Ran {
                 outcome,
                 chain,
@@ -236,9 +245,9 @@ impl Run<'_> {
                 };
                 (outcome, context)
             }
-            Err(_) => (
+            Err(timed_out) => (
                 Outcome::Failed {
-                    error: JobTimedOut::new(self.timeout).into(),
+                    error: timed_out.into(),
                     retry: true,
                 },
                 None,
@@ -250,6 +259,38 @@ impl Run<'_> {
         }
 
         ran
+    }
+
+    async fn exhausted(&self) -> Option<Error> {
+        let (job, payload, options, tries) = (self.job, self.payload, &self.options, self.tries);
+        if expired(payload, options) {
+            return Some(crate::error::fail(format!(
+                "`{}` has run past its `retry_for`",
+                payload.job
+            )));
+        }
+        if options.retry_for.is_none() && tries > 0 && job.attempts() > tries {
+            return Some(crate::error::fail(format!(
+                "`{}` has been attempted more than its {tries} `tries` allow",
+                payload.job
+            )));
+        }
+
+        let errors = self.errors.as_ref()?;
+        if errors.started().await {
+            return None;
+        }
+        tracing::warn!(
+            target: "laravel::queue",
+            job = %payload.job,
+            "The worker running this job stopped before it finished, which counts as an error"
+        );
+        errors.exceeded().await.then(|| {
+            crate::error::fail(format!(
+                "`{}` stopped its worker, and that was the last of its {} `max_errors`",
+                payload.job, errors.max
+            ))
+        })
     }
 
     async fn settle(&self, outcome: Outcome, context: Option<&ContextValues>) -> Result<JobOutcome> {
@@ -337,7 +378,7 @@ impl Run<'_> {
     async fn out_of_retries(&self) -> bool {
         let out_of_tries = match self.options.retry_for {
             Some(_) => expired(self.payload, &self.options),
-            None => self.job.attempts() >= self.options.tries.unwrap_or(DEFAULT_TRIES),
+            None => self.tries > 0 && self.job.attempts() >= self.tries,
         };
         if out_of_tries {
             return true;
@@ -361,11 +402,8 @@ impl Run<'_> {
             }
             Failed::Kept => {}
         }
-        if tokio::time::timeout(self.timeout, payload.run_failed_hook(place, &error, context))
-            .await
-            .is_err()
-        {
-            payload.report(JobTimedOut::new(self.timeout).into(), context).await;
+        if let Err(timed_out) = within(self.timeout, payload.run_failed_hook(place, &error, context)).await {
+            payload.report(timed_out.into(), context).await;
         }
         payload
             .in_context_with(context, async {
@@ -411,36 +449,14 @@ impl<T> Drop for AbortOnDrop<T> {
     }
 }
 
-async fn exhausted(job: &Reserved, payload: &Payload, options: &JobOptions, errors: Option<&Errors>) -> Option<Error> {
-    let tries = options.tries.unwrap_or(DEFAULT_TRIES);
-    if expired(payload, options) {
-        return Some(crate::error::fail(format!(
-            "`{}` has run past its `retry_for`",
-            payload.job
-        )));
+/// Run `future` for at most `timeout`, or for as long as it takes without one.
+async fn within<T>(timeout: Option<Duration>, future: impl Future<Output = T>) -> std::result::Result<T, JobTimedOut> {
+    match timeout {
+        Some(timeout) => tokio::time::timeout(timeout, future)
+            .await
+            .map_err(|_| JobTimedOut::new(timeout)),
+        None => Ok(future.await),
     }
-    if options.retry_for.is_none() && job.attempts() > tries {
-        return Some(crate::error::fail(format!(
-            "`{}` has been attempted more than its {tries} `tries` allow",
-            payload.job
-        )));
-    }
-
-    let errors = errors?;
-    if errors.started().await {
-        return None;
-    }
-    tracing::warn!(
-        target: "laravel::queue",
-        job = %payload.job,
-        "The worker running this job stopped before it finished, which counts as an error"
-    );
-    errors.exceeded().await.then(|| {
-        crate::error::fail(format!(
-            "`{}` stopped its worker, and that was the last of its {} `max_errors`",
-            payload.job, errors.max
-        ))
-    })
 }
 
 fn expired(payload: &Payload, options: &JobOptions) -> bool {
@@ -550,5 +566,16 @@ mod tests {
         assert_eq!(backoff(&delays, 2), Duration::from_secs(60));
         assert_eq!(backoff(&delays, 5), Duration::from_secs(60));
         assert_eq!(backoff(&[], 3), Duration::ZERO);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn attempts_run_until_they_finish_without_a_timeout() {
+        let day = Duration::from_secs(24 * 60 * 60);
+
+        assert!(within(None, tokio::time::sleep(day)).await.is_ok());
+        let timed_out = within(Some(Duration::from_secs(60)), tokio::time::sleep(day))
+            .await
+            .unwrap_err();
+        assert_eq!(timed_out.to_string(), "the job ran longer than its timeout of 1m");
     }
 }

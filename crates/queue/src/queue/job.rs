@@ -103,6 +103,7 @@ pub struct JobOptions {
     /// cache store for a day. When the worker can't reach the cache, it doesn't count the error.
     pub max_errors: Option<u32>,
     /// How long to wait before each retry, in order. The last delay repeats once the list runs out.
+    /// An empty list takes the worker's default.
     pub backoff: Vec<ExactDuration>,
     /// How long one attempt may run, or `None` for the worker's default.
     pub timeout: Option<ExactDuration>,

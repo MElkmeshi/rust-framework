@@ -154,6 +154,28 @@ impl Slow {
 }
 
 #[derive(Queueable)]
+struct Unreliable;
+
+#[job]
+impl Unreliable {
+    async fn handle(self, records: Inject<Records>, attempt: &Attempt) -> laravel::Result<()> {
+        records.push(format!("unreliable ran as attempt {}", attempt.number()));
+
+        Err(laravel::abort_with(500, "the upstream service is down"))
+    }
+}
+
+#[derive(Queueable)]
+struct Sleepy;
+
+#[job]
+impl Sleepy {
+    async fn handle(self) {
+        tokio::time::sleep(Duration::from_secs(30)).await;
+    }
+}
+
+#[derive(Queueable)]
 struct Meet(u32);
 
 #[derive(Default)]
@@ -794,6 +816,96 @@ mod sqlite {
             "{}",
             failures[1].error
         );
+    }
+
+    #[tokio::test]
+    async fn jobs_without_their_own_tries_and_backoff_take_the_workers() {
+        let (_directory, url) = sqlite("queue-worker-tries");
+        let app = application(url).await;
+        dispatch(&app, Unreliable).await;
+
+        work(&app, "--tries=3 --backoff=10,60")
+            .await
+            .assert_error_output_contains(" retrying  ");
+        assert_eq!(rows(&app).await, [row("default", 1, 10)]);
+        app.travel(10.seconds());
+        work(&app, "--tries=3 --backoff=10,60")
+            .await
+            .assert_error_output_contains(" retrying  ");
+        assert_eq!(rows(&app).await, [row("default", 2, 10 + 60)]);
+        app.travel(60.seconds());
+        work(&app, "--tries=3 --backoff=10,60")
+            .await
+            .assert_error_output_contains(" failed  ");
+        assert_eq!(
+            records(&app).await,
+            [
+                "unreliable ran as attempt 1",
+                "unreliable ran as attempt 2",
+                "unreliable ran as attempt 3",
+            ]
+        );
+        assert_eq!(failed(&app).await.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn workers_with_zero_tries_retry_jobs_without_their_own_tries_forever() {
+        let (_directory, url) = sqlite("queue-worker-unlimited-tries");
+        let app = application(url).await;
+        dispatch(&app, Unreliable).await;
+
+        work(&app, "--tries=0 --max-jobs=4")
+            .await
+            .assert_successful()
+            .assert_error_output_contains(" retrying  ");
+        assert_eq!(records(&app).await.len(), 4);
+        assert_eq!(rows(&app).await, [row("default", 4, 0)]);
+        assert!(failed(&app).await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_jobs_own_tries_backoff_and_timeout_win_over_the_workers() {
+        let (_directory, url) = sqlite("queue-worker-job-options-win");
+        let app = application(url).await;
+        dispatch(&app, Flaky { id: 1, failures: 5 }).await;
+
+        work(&app, "--tries=10 --backoff=5")
+            .await
+            .assert_error_output_contains(" retrying  ");
+        assert_eq!(rows(&app).await, [row("default", 1, 10)], "the job's own backoff");
+        app.travel(10.seconds());
+        work(&app, "--tries=10 --backoff=5")
+            .await
+            .assert_error_output_contains(" retrying  ");
+        app.travel(60.seconds());
+        work(&app, "--tries=10 --backoff=5")
+            .await
+            .assert_error_output_contains(" failed  ");
+        assert_eq!(failed(&app).await.len(), 1, "the job's own 3 tries");
+
+        dispatch(&app, Slow).await;
+        work(&app, "--timeout=600")
+            .await
+            .assert_error_output_contains(" failed  ");
+        assert_eq!(
+            failed(&app).await[1].error,
+            "the job ran longer than its timeout of 100ms"
+        );
+    }
+
+    #[tokio::test]
+    async fn jobs_without_their_own_timeout_take_the_workers() {
+        let (_directory, url) = sqlite("queue-worker-timeout");
+        let app = application(url).await;
+        dispatch(&app, Sleepy).await;
+
+        work(&app, "--timeout=1")
+            .await
+            .assert_successful()
+            .assert_error_output_contains(" failed  ");
+        let failures = failed(&app).await;
+        assert_eq!(failures.len(), 1);
+        assert_eq!(failures[0].error, "the job ran longer than its timeout of 1s");
     }
 
     /// A failure whose retry would come back past `retry_for` fails now, so the failed job keeps
