@@ -27,5 +27,5 @@ pub use laravel_core::time::{
     SpanCompare, SpanFieldwise, SpanRelativeTo, SpanRound, SpanTotal, Timestamp, TimestampArithmetic,
     TimestampDifference, TimestampDisplayWithOffset, TimestampRound, TimestampSeries, ToSpan, Unit, Weekday,
     ZonedDateTime, ZonedDateTimeArithmetic, ZonedDateTimeDifference, ZonedDateTimeRound, ZonedDateTimeSeries,
-    ZonedDateTimeWith, civil, fmt, today, tz,
+    ZonedDateTimeWith, civil, fmt, json, today, tz,
 };

@@ -971,6 +971,61 @@ async fn passwords_fill_optional_password_columns_with_their_hash() -> laravel::
 }
 
 #[model]
+#[derive(PartialEq, Deserialize)]
+pub struct Bulletin {
+    pub id: i64,
+    pub published_at: Option<Timestamp>,
+    pub archived_at: Option<Timestamp>,
+    #[serde(with = "laravel::time::fmt::serde::timestamp::second::required")]
+    pub reviewed_at: Timestamp,
+    pub created_at: Timestamp,
+    pub updated_at: Timestamp,
+}
+
+#[tokio::test]
+async fn timestamps_serialize_with_six_fractional_digits_in_utc_as_laravel_does() -> laravel::Result<()> {
+    let app = app();
+    app.travel_to(at("2026-12-03T17:12:38Z"));
+
+    app.scope(async || {
+        db::default_connection()?
+            .schema()
+            .create("bulletins", |table| {
+                table.id();
+                table.timestamp("published_at").nullable();
+                table.timestamp("archived_at").nullable();
+                table.timestamp("reviewed_at");
+                table.timestamps();
+            })
+            .await?;
+
+        let bulletin = create!(Bulletin {
+            published_at: Some(at("2026-12-03T17:12:38.5Z")),
+            archived_at: None::<Timestamp>,
+            reviewed_at: at("2026-12-01T08:00:00Z"),
+        })
+        .await?;
+        let serialized = serde_json::to_value(&bulletin)?;
+        assert_eq!(
+            serialized,
+            json!({
+                "id": bulletin.id,
+                "published_at": "2026-12-03T17:12:38.500000Z",
+                "archived_at": null,
+                "reviewed_at": 1_796_112_000,
+                "created_at": "2026-12-03T17:12:38.000000Z",
+                "updated_at": "2026-12-03T17:12:38.000000Z",
+            })
+        );
+        let cached: Bulletin = serde_json::from_value(serialized)?;
+        assert_eq!(cached, bulletin);
+
+        Ok(())
+    })
+    .await
+}
+
+#[model]
 #[derive(PartialEq)]
 pub struct Device {
     pub id: i64,

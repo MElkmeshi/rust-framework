@@ -1464,6 +1464,8 @@ update!(drafts { published_at: laravel::now() }).await?;
 
 Because `#[model]` derives `Serialize` automatically, you can return models directly from JSON endpoints (`Json(post)`) or pass them to Inertia pages (`props! { post }`) and views (`data! { post }`). By default, every column on your struct is included in the serialized output.
 
+As in Laravel, `Timestamp` columns such as `created_at` and `updated_at` serialize in UTC with six fractional digits, so `"2026-10-05T14:30:00.000000Z"` rather than `"2026-10-05T14:30:00Z"`, and clients that read dates from a Laravel application read them unchanged. A column with its own `#[serde(with = "..")]` or `#[serde(serialize_with = "..")]` keeps it. Other date columns, like `civil::Date`, serialize as Jiff writes them (`"2026-10-05"`).
+
 To hide a column from serialized responses, like an internal note or billing identifier, annotate it with `#[serde(skip)]` (or `#[serde(skip_serializing)]` if the model also derives `Deserialize`):
 
 ```rust
@@ -1497,7 +1499,7 @@ A few fields are skipped automatically without any attribute:
 
 Standard Serde attributes also work on models: use `#[serde(rename = "...")]` on a column, `#[serde(rename_all = "camelCase")]` on the struct (which renames columns, loaded relationships, and relationship aggregates), or `#[serde(skip_serializing_if = "Option::is_none")]` to omit `None` values. Derive `Deserialize` on a model only when you need to deserialize it back from JSON, for example when storing it in the [cache](cache.md).
 
-When an endpoint needs a different JSON shape than your model (for example, exposing extra fields only to administrators or including computed properties), define a dedicated response struct deriving `Serialize` and return it with `Json`:
+When an endpoint needs a different JSON shape than your model (for example, exposing extra fields only to administrators or including computed properties), define a dedicated response struct deriving `Serialize` and return it with `Json`. To write its timestamps as a model does, mark them `#[serde(with = "laravel::time::json::required")]` (or `laravel::time::json::optional` for an `Option<Timestamp>`):
 
 ```rust
 use laravel::prelude::*;

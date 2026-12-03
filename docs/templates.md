@@ -706,7 +706,7 @@ These are the filters you'll reach for most often. Check out [MiniJinja's filter
 | `for_humans` | Formats a relative time like `3 minutes ago` or `in 2 hours`, measured from [`laravel::now()`](time.md#the-current-time). |
 | `compact_for_humans` | Abbreviates the unit in a relative time: `{{ post.created_at\|compact_for_humans }}` renders `3m ago` instead of `3 minutes ago`. |
 
-These filters accept ISO date and timestamp strings serialized by your models (for example, `2026-10-05T14:30:00Z` and `2026-10-05`).
+These filters accept ISO date and timestamp strings serialized by your models (for example, `2026-10-05T14:30:00.000000Z` and `2026-10-05`).
 
 | Maps | Description |
 | --- | --- |

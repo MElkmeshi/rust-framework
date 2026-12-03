@@ -267,7 +267,7 @@ let recent: Vec<Post> = db::table("posts")
 
 By default, Laravel stores timestamps with microsecond precision (6 fractional digits) and truncates outgoing values to that precision before writing them to the database. You can customize this with `DB_TIME_PRECISION`; see [time precision](database.md#time-precision) in the database guide for details.
 
-Jiff's types support Serde. A `Timestamp` serializes as RFC 3339 text (`"2026-10-05T19:30:00Z"`), so it round-trips through JSON and [Inertia](inertia.md) props. To learn how each database engine stores dates and timestamps, check out [dates and timestamps](database.md#dates-and-timestamps) in the database guide.
+Jiff's types support Serde. A `Timestamp` serializes as RFC 3339 text (`"2026-10-05T19:30:00Z"`), so it round-trips through JSON and [Inertia](inertia.md) props. A [model](models.md#serializing-models) writes its `Timestamp` columns the way Laravel does, in UTC with six fractional digits (`"2026-10-05T19:30:00.000000Z"`). To write a `Timestamp` field of your own struct the same way, mark it `#[serde(with = "laravel::time::json::required")]`, or `laravel::time::json::optional` for an `Option<Timestamp>`. To learn how each database engine stores dates and timestamps, check out [dates and timestamps](database.md#dates-and-timestamps) in the database guide.
 
 <a name="testing"></a>
 ## Testing

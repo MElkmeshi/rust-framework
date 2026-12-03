@@ -1855,8 +1855,8 @@ When a relationship includes a [join row](#defining-join-row-models), each relat
             "join": {
                 "level": "owner",
                 "expires_at": null,
-                "created_at": "2026-11-10T09:00:00Z",
-                "updated_at": "2026-11-10T09:00:00Z"
+                "created_at": "2026-11-10T09:00:00.000000Z",
+                "updated_at": "2026-11-10T09:00:00.000000Z"
             }
         }
     ]
@@ -1917,8 +1917,8 @@ pub async fn show(mut post: Post) -> laravel::Result<Json<Post>> {
                     "type": "post",
                     "id": 1
                 },
-                "created_at": "2026-11-10T09:00:00Z",
-                "updated_at": "2026-11-10T09:00:00Z"
+                "created_at": "2026-11-10T09:00:00.000000Z",
+                "updated_at": "2026-11-10T09:00:00.000000Z"
             }
         }
     ]

@@ -1008,6 +1008,7 @@ impl Column {
     /// Read and remove the field's `#[key]`, `#[column("..")]`, and `#[default]` attributes.
     pub(crate) fn of(field: &mut Field) -> syn::Result<Self> {
         reject_serialized_secret(field)?;
+        serialize_timestamp_as_laravel(field);
         let ident = field.ident.clone().expect("named fields have names");
         let mut is_key = false;
         let mut default = false;
@@ -1376,19 +1377,7 @@ fn reject_serialized_secret(field: &Field) -> syn::Result<()> {
     let Some(secret) = secret(&field.ty) else {
         return Ok(());
     };
-    let skipped = field
-        .attrs
-        .iter()
-        .filter(|attr| attr.path().is_ident("serde"))
-        .any(|attr| {
-            attr.parse_args_with(Punctuated::<Meta, Token![,]>::parse_terminated)
-                .is_ok_and(|metas| {
-                    metas
-                        .iter()
-                        .any(|meta| meta.path().is_ident("skip") || meta.path().is_ident("skip_serializing"))
-                })
-        });
-    if skipped {
+    if has_serde(field, &["skip", "skip_serializing"]) {
         return Ok(());
     }
 
@@ -1403,6 +1392,48 @@ fn reject_serialized_secret(field: &Field) -> syn::Result<()> {
     };
 
     Err(syn::Error::new_spanned(&field.ty, message))
+}
+
+/// Whether one of the field's `#[serde(..)]` attributes holds one of `names`.
+fn has_serde(field: &Field, names: &[&str]) -> bool {
+    field
+        .attrs
+        .iter()
+        .filter(|attr| attr.path().is_ident("serde"))
+        .any(|attr| {
+            attr.parse_args_with(Punctuated::<Meta, Token![,]>::parse_terminated)
+                .is_ok_and(|metas| {
+                    metas
+                        .iter()
+                        .any(|meta| names.iter().any(|name| meta.path().is_ident(name)))
+                })
+        })
+}
+
+/// Serialize a `Timestamp` or `Option<Timestamp>` field in Laravel's JSON form, as
+/// `"2026-10-05T14:30:00.000000Z"`, unless the field tells serde how to write it.
+fn serialize_timestamp_as_laravel(field: &mut Field) {
+    let optional = syntax::option_inner(&field.ty);
+    let syn::Type::Path(path) = optional.unwrap_or(&field.ty) else {
+        return;
+    };
+    let is_timestamp = path
+        .path
+        .segments
+        .last()
+        .is_some_and(|segment| segment.ident == "Timestamp");
+    if !is_timestamp || has_serde(field, &["with", "serialize_with", "skip", "skip_serializing"]) {
+        return;
+    }
+
+    let serialize = if optional.is_some() {
+        "::laravel::time::json::optional::serialize"
+    } else {
+        "::laravel::time::json::required::serialize"
+    };
+    field
+        .attrs
+        .push(syn::parse_quote!(#[serde(serialize_with = #serialize)]));
 }
 
 /// The derives that `#[model]` and `#[join_row]` add to their struct, with the serde crate that
