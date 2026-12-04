@@ -245,7 +245,9 @@ let titles: Vec<String> = cache::remember("posts:titles", 1.hour(), async || {
 
 Because the closure returns a `laravel::Result`, you may use `?` inside it. If the closure returns an error, `remember` propagates the error without caching anything.
 
-If several concurrent requests miss the cache at the same time, each runs the closure. When the work should only run once at a time, coordinate it with an [atomic lock](#atomic-locks).
+If several concurrent requests in the same process miss the same key of the same store, only the first runs the closure. The others wait for its value, each reading its own type from the stored JSON, so the closure doesn't run once per request when a popular entry expires. If the closure returns an error, every waiting request receives it, nothing is cached, and the next call runs the closure again. If the first request is cancelled before its closure finishes, a waiting request runs its own closure instead. Misses of other keys and other stores never wait on each other.
+
+Requests in other processes or on other servers don't wait for each other. When the work should only run once across all of them, coordinate it with an [atomic lock](#atomic-locks).
 
 <a name="stale-while-revalidate"></a>
 ### Stale while revalidate
@@ -264,7 +266,7 @@ let posts: u64 = cache::flexible("posts:count", 5.minutes(), 10.minutes(), async
 .await?;
 ```
 
-For the first 5 minutes, `flexible` returns the cached value directly. Between 5 and 10 minutes, it returns the stale value immediately while [managed background work](tasks.md#managed-background-work) recomputes the fresh value so the request doesn't block. After 10 minutes, the entry expires and the next request recomputes it inline like `remember`.
+For the first 5 minutes, `flexible` returns the cached value directly. Between 5 and 10 minutes, it returns the stale value immediately while [managed background work](tasks.md#managed-background-work) recomputes the fresh value so the request doesn't block. After 10 minutes, the entry expires and the next request recomputes it inline like `remember`, and concurrent requests in the same process wait for that one computation. The computation runs in a [spawned task](tasks.md#spawned-tasks), so cancelling the request that started it doesn't stop it, and the waiting requests still receive its value.
 
 Because the closure may execute after the HTTP response is sent, move or clone any captured data into the closure.
 

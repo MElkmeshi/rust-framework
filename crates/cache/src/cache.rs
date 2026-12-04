@@ -2,6 +2,7 @@
 
 mod drivers;
 mod failover;
+mod flight;
 mod lazy;
 mod lock;
 mod memo;

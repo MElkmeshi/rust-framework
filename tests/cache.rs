@@ -21,6 +21,11 @@ struct User {
     name: String,
 }
 
+#[derive(Debug, Serialize, Deserialize)]
+struct Name {
+    name: String,
+}
+
 fn taylor() -> User {
     User {
         id: 42,
@@ -288,6 +293,179 @@ async fn remember_stores_what_the_callback_returns() -> laravel::Result<()> {
             .await;
             assert_eq!(failed.unwrap_err().status(), 503);
             assert!(!cache::has("failing").await?, "errors aren't cached");
+
+            Ok(())
+        })
+        .await
+}
+
+async fn slowly<T>(value: T) -> laravel::Result<T> {
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    Ok(value)
+}
+
+#[tokio::test]
+async fn concurrent_misses_of_a_key_run_one_callback() -> laravel::Result<()> {
+    app()
+        .scope(async || {
+            let calls = Arc::new(AtomicUsize::new(0));
+            let remembering: Vec<_> = (0..8)
+                .map(|_| {
+                    let calls = Arc::clone(&calls);
+                    laravel::task::spawn(cache::remember("user", MINUTE, move || async move {
+                        calls.fetch_add(1, Ordering::SeqCst);
+                        slowly(taylor()).await
+                    }))
+                })
+                .collect();
+            for remembered in remembering {
+                assert_eq!(remembered.await??, taylor());
+            }
+            assert_eq!(calls.load(Ordering::SeqCst), 1, "remember runs one callback");
+            assert_eq!(cache::get::<User>("user").await?, Some(taylor()));
+
+            let calls = Arc::new(AtomicUsize::new(0));
+            let flexing: Vec<_> = (0..8)
+                .map(|_| {
+                    let calls = Arc::clone(&calls);
+                    laravel::task::spawn(cache::flexible("stats", MINUTE, HOUR, move || async move {
+                        calls.fetch_add(1, Ordering::SeqCst);
+                        slowly(taylor()).await
+                    }))
+                })
+                .collect();
+            for flexed in flexing {
+                assert_eq!(flexed.await??, taylor());
+            }
+            assert_eq!(calls.load(Ordering::SeqCst), 1, "flexible runs one callback");
+
+            let names: Vec<_> = (0..4)
+                .map(|_| laravel::task::spawn(cache::remember("name", MINUTE, async || slowly(taylor()).await)))
+                .collect();
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            let name = cache::remember("name", MINUTE, async || Ok(Name { name: "Abigail".into() })).await?;
+            assert_eq!(name.name, "Taylor", "a waiter reads its own type from the stored JSON");
+            for user in names {
+                assert_eq!(user.await??, taylor());
+            }
+
+            Ok(())
+        })
+        .await
+}
+
+#[tokio::test]
+async fn dropping_the_first_caller_doesnt_fail_the_callers_waiting_for_it() -> laravel::Result<()> {
+    app()
+        .scope(async || {
+            let first = laravel::task::spawn(cache::remember("user", MINUTE, async || slowly(1).await));
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            let waiting = laravel::task::spawn(cache::remember("user", MINUTE, async || Ok(2)));
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            first.abort();
+            assert_eq!(
+                waiting.await??,
+                2,
+                "a waiter runs its own callback when remember's first caller is dropped"
+            );
+            assert_eq!(cache::get::<i32>("user").await?, Some(2));
+
+            let calls = Arc::new(AtomicUsize::new(0));
+            let flexible = |value: usize| {
+                let calls = Arc::clone(&calls);
+                cache::flexible("stats", MINUTE, HOUR, move || async move {
+                    calls.fetch_add(1, Ordering::SeqCst);
+                    slowly(value).await
+                })
+            };
+            let first = laravel::task::spawn(flexible(1));
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            let waiting = laravel::task::spawn(flexible(2));
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            first.abort();
+            assert_eq!(waiting.await??, 1, "flexible's callback outlives its first caller");
+            assert_eq!(calls.load(Ordering::SeqCst), 1);
+            assert_eq!(cache::get::<usize>("stats").await?, Some(1));
+
+            Ok(())
+        })
+        .await
+}
+
+#[tokio::test]
+async fn a_failed_callback_fails_its_waiters_and_the_next_call_runs_again() -> laravel::Result<()> {
+    app()
+        .scope(async || {
+            let calls = Arc::new(AtomicUsize::new(0));
+            let failing: Vec<_> = (0..4)
+                .map(|_| {
+                    let calls = Arc::clone(&calls);
+                    laravel::task::spawn(cache::remember("user", MINUTE, move || async move {
+                        calls.fetch_add(1, Ordering::SeqCst);
+                        slowly(()).await?;
+                        Err::<User, _>(laravel::abort_with(503, "unavailable"))
+                    }))
+                })
+                .collect();
+            for failed in failing {
+                assert_eq!(failed.await?.unwrap_err().status(), 503);
+            }
+            assert_eq!(calls.load(Ordering::SeqCst), 1);
+            assert!(!cache::has("user").await?, "errors aren't cached");
+
+            assert_eq!(cache::remember("user", MINUTE, async || Ok(taylor())).await?, taylor());
+
+            let failing: Vec<_> = (0..4)
+                .map(|_| {
+                    laravel::task::spawn(cache::flexible("stats", MINUTE, HOUR, async || {
+                        slowly(()).await?;
+                        Err::<User, _>(laravel::abort_with(503, "unavailable"))
+                    }))
+                })
+                .collect();
+            for failed in failing {
+                assert_eq!(failed.await?.unwrap_err().status(), 503);
+            }
+            assert!(!cache::has("stats").await?);
+            assert_eq!(
+                cache::flexible("stats", MINUTE, HOUR, async || Ok(taylor())).await?,
+                taylor()
+            );
+
+            Ok(())
+        })
+        .await
+}
+
+#[tokio::test]
+async fn misses_of_other_keys_and_stores_dont_wait() -> laravel::Result<()> {
+    app()
+        .scope(async || {
+            let released = Arc::new(tokio::sync::Notify::new());
+            let blocking = {
+                let released = Arc::clone(&released);
+                laravel::task::spawn(cache::remember("user", MINUTE, move || async move {
+                    released.notified().await;
+                    Ok(1)
+                }))
+            };
+            tokio::time::sleep(Duration::from_millis(10)).await;
+
+            let independent = async {
+                let other_key = cache::remember("visits", MINUTE, async || Ok(2)).await?;
+                let other_store = cache::store("other")?.remember("user", MINUTE, async || Ok(3)).await?;
+                let other_flexible = cache::store("other")?
+                    .flexible("user:flexible", MINUTE, HOUR, async || Ok(4))
+                    .await?;
+
+                Ok::<_, laravel::Error>((other_key, other_store, other_flexible))
+            };
+            let finished = tokio::time::timeout(Duration::from_secs(5), independent).await;
+            released.notify_one();
+
+            assert_eq!(finished.expect("other keys and stores don't wait")?, (2, 3, 4));
+            assert_eq!(blocking.await??, 1);
 
             Ok(())
         })

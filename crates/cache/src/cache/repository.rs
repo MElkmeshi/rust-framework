@@ -8,6 +8,7 @@ use serde::Serialize;
 use serde::de::DeserializeOwned;
 use tracing::Instrument;
 
+use super::flight::{self, Flight, Joined};
 use super::lock::Lock;
 use super::store::ErasedStore;
 use crate::clock::exact_duration;
@@ -203,14 +204,22 @@ impl Repository {
     ///
     /// Panics outside an application context.
     pub async fn put(&self, key: &str, value: impl Serialize, ttl: impl Into<ZonedDateTimeArithmetic>) -> Result<()> {
-        let context = context();
+        context();
         let ttl = exact_duration(ttl);
         if ttl.is_zero() {
             self.forget(key).await?;
             return Ok(());
         }
 
-        let value = self.encode(key, value)?;
+        self.put_encoded(key, self.encode(key, value)?, ttl).await
+    }
+
+    async fn put_encoded(&self, key: &str, value: String, ttl: Duration) -> Result<()> {
+        let context = context();
+        if ttl.is_zero() {
+            self.forget(key).await?;
+            return Ok(());
+        }
 
         let started = Instant::now();
         let prefixed = self.key(key);
@@ -483,10 +492,15 @@ impl Repository {
 
     /// The cached value of a key, or else the callback's value, which `remember` stores for `ttl`.
     ///
-    /// Concurrent misses each run the callback. When the work must happen once, use
-    /// [`add`](Self::add) as a claim. When the callback fails, `remember` returns its error and
-    /// stores nothing. A cached value that can't be read as a `T`, such as one cached before the
-    /// type changed, counts as a miss, so the callback replaces it.
+    /// Callers in this process that miss the same key of the same store while the callback runs
+    /// wait for its value instead of running their own callback, and each reads its own `T` from
+    /// the value's JSON. When the callback fails, `remember` returns its error to every waiter and
+    /// stores nothing, so the next call runs the callback again. When the first caller is dropped
+    /// before its callback finishes, a waiter runs its own callback instead. Other keys and stores
+    /// don't wait, and neither do other processes: when the work must happen once across
+    /// processes, use [`add`](Self::add) as a claim or a [lock](Self::lock). A cached value that
+    /// can't be read as a `T`, such as one cached before the type changed, counts as a miss, so
+    /// the callback replaces it.
     ///
     /// ```no_run
     /// # #[derive(serde::Serialize, serde::Deserialize)] struct User;
@@ -519,16 +533,24 @@ impl Repository {
         Fut: Future<Output = Result<T>>,
     {
         let ttl = exact_duration(ttl);
-        if let (Some(value), _) = self.read(key).await?
-            && let Ok(value) = serde_json::from_str(&value)
-        {
-            return Ok(value);
-        }
+        let flight = loop {
+            if let (Some(value), _) = self.read(key).await?
+                && let Ok(value) = serde_json::from_str(&value)
+            {
+                return Ok(value);
+            }
 
-        let value = callback().await?;
-        self.put(key, &value, ttl).await?;
+            match self.board(key, &[key]).await? {
+                Boarding::Lead(flight) => break flight,
+                Boarding::Landed(value) => return Ok(value),
+                Boarding::Retry => {}
+            }
+        };
 
-        Ok(value)
+        let outcome = self.build(key, ttl, callback).await;
+        flight.land(&outcome);
+
+        outcome.map(|(value, _)| value)
     }
 
     /// The cached value of a key, served while it's stale and refreshed in the background.
@@ -557,6 +579,11 @@ impl Repository {
     /// instead of returning it.
     /// A cached value that can't be read as a `T` counts as expired, as in `remember`.
     ///
+    /// When the callback runs before returning, callers in this process that miss the same key
+    /// while it runs wait for its value, as in `remember`. The callback runs in a
+    /// [task](crate::task::spawn), so dropping the caller that started it doesn't stop it, and
+    /// the waiters still get its value.
+    ///
     /// # Errors
     ///
     /// Fails when the store can't be read or written, or with the callback's error when it runs
@@ -564,7 +591,8 @@ impl Repository {
     ///
     /// # Panics
     ///
-    /// Panics outside an application context.
+    /// Panics outside an application context, and with the callback's panic when it runs before
+    /// returning.
     pub async fn flexible<T, F, Fut>(
         &self,
         key: &str,
@@ -579,25 +607,43 @@ impl Repository {
     {
         let (fresh, stale) = (exact_duration(fresh), exact_duration(stale));
         let keys = [key.to_owned(), flexible_created_key(key)];
-        let mut found = self.read_many(&keys, |read| read == key).await?.0.into_iter();
-        let (value, created) = (found.next().flatten(), found.next().flatten());
+        let flight = loop {
+            let mut found = self.read_many(&keys, |read| read == key).await?.0.into_iter();
+            let (value, created) = (found.next().flatten(), found.next().flatten());
 
-        if let (Some(value), Some(created)) = (value, created)
-            && let Ok(value) = serde_json::from_str::<T>(&value)
-        {
-            let created: i64 = serde_json::from_str(&created)?;
-            if milliseconds_now() < created.saturating_add(milliseconds(fresh)) {
+            if let (Some(value), Some(created)) = (value, created)
+                && let Ok(value) = serde_json::from_str::<T>(&value)
+            {
+                let created: i64 = serde_json::from_str(&created)?;
+                if milliseconds_now() < created.saturating_add(milliseconds(fresh)) {
+                    return Ok(value);
+                }
+
+                self.refresh_flexible(key, created, stale, callback);
                 return Ok(value);
             }
 
-            self.refresh_flexible(key, created, stale, callback);
-            return Ok(value);
+            match self.board(key, &[&keys[0], &keys[1]]).await? {
+                Boarding::Lead(flight) => break flight,
+                Boarding::Landed(value) => return Ok(value),
+                Boarding::Retry => {}
+            }
+        };
+
+        let repository = self.clone();
+        let key = key.to_owned();
+        let build = crate::task::spawn(async move {
+            let outcome = repository.build_flexible(&key, stale, callback).await;
+            flight.land(&outcome);
+
+            outcome.map(|(value, _)| value)
+        });
+
+        match build.await {
+            Ok(outcome) => outcome,
+            Err(error) if error.is_panic() => std::panic::resume_unwind(error.into_panic()),
+            Err(error) => Err(error.into()),
         }
-
-        let value = callback().await?;
-        self.put_flexible(key, self.encode(key, &value)?, stale).await?;
-
-        Ok(value)
     }
 
     /// Remove expired values and locks from the store now, and return whether the store prunes
@@ -683,6 +729,52 @@ impl Repository {
 
     fn key(&self, key: &str) -> String {
         format!("{}{key}", self.prefix)
+    }
+
+    /// Lead the flight building `key` when none is in flight, or else wait for the value of the one
+    /// that is. A waiter forgets the memoized misses of `read`, the keys it read, so its memo reads
+    /// the stored value next. It retries when the leader stopped before landing a value, or landed
+    /// one that isn't a `T`.
+    async fn board<T: DeserializeOwned>(&self, key: &str, read: &[&str]) -> Result<Boarding<T>> {
+        let waiter = match flight::join(self.id, &self.key(key)) {
+            Joined::Leader(flight) => return Ok(Boarding::Lead(flight)),
+            Joined::Waiter(waiter) => waiter,
+        };
+
+        let Some(landing) = waiter.landing().await else {
+            return Ok(Boarding::Retry);
+        };
+        let encoded = landing?;
+        let prefixed: Vec<String> = read.iter().map(|key| self.key(key)).collect();
+        self.forget_memoized(&context(), prefixed.iter().map(String::as_str));
+
+        Ok(serde_json::from_str(&encoded).map_or(Boarding::Retry, Boarding::Landed))
+    }
+
+    async fn build<T, F, Fut>(&self, key: &str, ttl: Duration, callback: F) -> Result<(T, Arc<str>)>
+    where
+        T: Serialize,
+        F: FnOnce() -> Fut,
+        Fut: Future<Output = Result<T>>,
+    {
+        let value = callback().await?;
+        let encoded = self.encode(key, &value)?;
+        self.put_encoded(key, encoded.clone(), ttl).await?;
+
+        Ok((value, encoded.into()))
+    }
+
+    async fn build_flexible<T, F, Fut>(&self, key: &str, stale: Duration, callback: F) -> Result<(T, Arc<str>)>
+    where
+        T: Serialize,
+        F: FnOnce() -> Fut,
+        Fut: Future<Output = Result<T>>,
+    {
+        let value = callback().await?;
+        let encoded = self.encode(key, &value)?;
+        self.put_flexible(key, encoded.clone(), stale).await?;
+
+        Ok((value, encoded.into()))
     }
 
     fn encode(&self, key: &str, value: impl Serialize) -> Result<String> {
@@ -885,6 +977,12 @@ impl Repository {
 
         let _ = crate::task::background(refresh);
     }
+}
+
+enum Boarding<T> {
+    Lead(Flight),
+    Landed(T),
+    Retry,
 }
 
 #[track_caller]
